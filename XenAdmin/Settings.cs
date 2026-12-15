@@ -42,6 +42,7 @@ using XenAdmin.Dialogs.RestoreSession;
 using XenAdmin.Network;
 using XenAPI;
 using XenCenterLib;
+using XenCenterLib.Fido2;
 
 
 namespace XenAdmin
@@ -171,16 +172,13 @@ namespace XenAdmin
 
                     Program.MainWindow.CloseSplashScreen();
 
-                    var vault = MainKeyVault.Deserialize(Properties.Settings.Default.MainKeySlots);
-                    Func<Task<byte[]>> unlockWithHello = null;
-                    if (vault != null && vault.GetSecretSlots(WindowsHello.SLOT_TYPE).Count > 0)
-                        unlockWithHello = () => WindowsHello.UnlockAsync(vault);
+                    var quickUnlockMethods = GetQuickUnlockMethods(MainKeyVault.Deserialize(Properties.Settings.Default.MainKeySlots));
 
                     bool unlocked = false;
                     bool isRetry = false;
                     while (!unlocked)
                     {
-                        using (var dialog = new LoadSessionDialog(isRetry, unlockWithHello))
+                        using (var dialog = new LoadSessionDialog(isRetry, quickUnlockMethods))
                         {
                             if (dialog.ShowDialog(Program.MainWindow) != DialogResult.OK)
                                 break;
@@ -212,6 +210,37 @@ namespace XenAdmin
                 Program.SkipSessionSave = true;
                 RestoreSessionWithPassword(null, false);
             }
+        }
+
+        /// <summary>
+        /// The unlock methods other than the password that the vault has slots for. Windows
+        /// Hello comes first, so it is the one started automatically.
+        /// </summary>
+        private static List<QuickUnlockMethod> GetQuickUnlockMethods(MainKeyVault vault)
+        {
+            var methods = new List<QuickUnlockMethod>();
+            if (vault == null)
+                return methods;
+
+            if (vault.GetSecretSlots(WindowsHello.SLOT_TYPE).Count > 0)
+            {
+                methods.Add(new QuickUnlockMethod(
+                    UnlockStrings.Get("WINDOWS_HELLO_USE"),
+                    UnlockStrings.Get("WINDOWS_HELLO_WAITING"),
+                    UnlockStrings.Get("WINDOWS_HELLO_UNLOCK_FAILED"),
+                    owner => WindowsHello.UnlockAsync(vault)));
+            }
+
+            if (Fido2Unlock.HasSlots(vault) && SecurityKey.IsAvailable)
+            {
+                methods.Add(new QuickUnlockMethod(
+                    UnlockStrings.Get("FIDO2_USE"),
+                    UnlockStrings.Get("FIDO2_WAITING"),
+                    UnlockStrings.Get("FIDO2_UNLOCK_FAILED"),
+                    owner => SecurityKey.UnlockAsync(vault, owner)));
+            }
+
+            return methods;
         }
 
         /// <summary>

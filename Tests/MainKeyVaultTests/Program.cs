@@ -36,6 +36,7 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using XenCenterLib;
+using XenCenterLib.Fido2;
 
 namespace MainKeyVaultTests
 {
@@ -72,6 +73,13 @@ namespace MainKeyVaultTests
             Run("Secret slot: survives password change and serialization", SecretSlotWithPasswordChange);
             Run("Secret slot: remove, multiple slots, malformed slots", SecretSlotManagement);
             Run("Secret slot: invalid arguments are rejected", SecretSlotValidation);
+            Run("FIDO2: PRF input maps to the WebAuthn hmac-secret salt", Fido2PrfSalt);
+            Run("FIDO2: enrol and unlock with a (simulated) key", Fido2EnrollAndUnlock);
+            Run("FIDO2: backup key shares the salt; unknown key does not match", Fido2MultipleKeys);
+            Run("FIDO2: cancelling enrolment or unlock changes nothing", Fido2Cancel);
+            Run("FIDO2: unavailable authenticator and Linux stub", Fido2Unavailable);
+            Run("FIDO2: slots coexist with Hello and password changes", Fido2WithOtherSlots);
+            Run("FIDO2: platform authenticator for this OS", Fido2PlatformAuthenticator);
             Run("Timing: one PBKDF2 derivation at 600,000 iterations", Timing);
 
             Console.WriteLine();
@@ -426,6 +434,180 @@ namespace MainKeyVaultTests
             AssertThrows<ArgumentException>(() => vault.AddSecretSlot("hello", id, challenge, new byte[16], mainKey), "short secret");
             AssertThrows<ArgumentException>(() => vault.AddSecretSlot("hello", id, challenge, secret, new byte[16]), "short main key");
             AssertEqual(0, vault.GetSecretSlots("hello").Count, "a rejected slot was added");
+        }
+
+        private static void Fido2PrfSalt()
+        {
+            byte[] input = EncryptionUtils.GetRandomBytes(32);
+            byte[] expected;
+            using (var sha = SHA256.Create())
+                expected = sha.ComputeHash(Encoding.UTF8.GetBytes("WebAuthn PRF").Concat(new byte[] { 0 }).Concat(input).ToArray());
+
+            AssertEqual(ToHex(expected), ToHex(Fido2Prf.ToHmacSecretSalt(input)), "salt");
+            AssertEqual(32, Fido2Prf.ToHmacSecretSalt(new byte[0]).Length, "salt length for empty input");
+        }
+
+        private static void Fido2EnrollAndUnlock()
+        {
+            var key = new FakeSecurityKey();
+            var vault = MainKeyVault.CreateWithPassword("pw", out byte[] mainKey);
+
+            Assert(Fido2Unlock.Enroll(key, vault, mainKey, IntPtr.Zero), "enrolment reported cancelled");
+            Assert(Fido2Unlock.HasSlots(vault), "no fido2 slot");
+            AssertEqual(1, key.MakeCredentialCalls, "make credential calls");
+            AssertEqual(Fido2Unlock.RP_ID, key.LastRpId, "rp id");
+
+            var reloaded = MainKeyVault.Deserialize(vault.Serialize());
+            byte[] unlocked = Fido2Unlock.Unlock(key, reloaded, IntPtr.Zero);
+            AssertEqual(ToHex(mainKey), ToHex(unlocked), "main key");
+        }
+
+        private static void Fido2MultipleKeys()
+        {
+            var keyA = new FakeSecurityKey();
+            var keyB = new FakeSecurityKey();
+            var keyC = new FakeSecurityKey();
+            var vault = MainKeyVault.CreateWithPassword("pw", out byte[] mainKey);
+
+            Fido2Unlock.Enroll(keyA, vault, mainKey, IntPtr.Zero);
+            Fido2Unlock.Enroll(keyB, vault, mainKey, IntPtr.Zero);
+
+            var slots = vault.GetSecretSlots(Fido2Unlock.SLOT_TYPE);
+            AssertEqual(2, slots.Count, "slot count");
+            AssertEqual(ToHex(slots[0].Challenge), ToHex(slots[1].Challenge), "keys do not share the PRF input");
+
+            int callsBeforeUnlock = keyB.GetPrfCalls;
+            AssertEqual(ToHex(mainKey), ToHex(Fido2Unlock.Unlock(keyB, vault, IntPtr.Zero)), "backup key");
+            AssertEqual(1, keyB.GetPrfCalls - callsBeforeUnlock, "one prompt for all keys");
+            AssertEqual(2, keyB.LastAllowListCount, "allow list size");
+
+            try
+            {
+                Fido2Unlock.Unlock(keyC, vault, IntPtr.Zero);
+                Fail("unknown key unlocked or did not throw");
+            }
+            catch (Fido2Exception e)
+            {
+                AssertEqual(Fido2Error.NoMatchingSlot, e.Error, "error for unknown key");
+            }
+        }
+
+        private static void Fido2Cancel()
+        {
+            var vault = MainKeyVault.CreateWithPassword("pw", out byte[] mainKey);
+
+            var cancelCreate = new FakeSecurityKey { CancelMakeCredential = true };
+            Assert(!Fido2Unlock.Enroll(cancelCreate, vault, mainKey, IntPtr.Zero), "cancelled create reported success");
+
+            var cancelPrf = new FakeSecurityKey { CancelGetPrf = true };
+            Assert(!Fido2Unlock.Enroll(cancelPrf, vault, mainKey, IntPtr.Zero), "cancelled PRF reported success");
+            AssertEqual(0, vault.GetSecretSlots(Fido2Unlock.SLOT_TYPE).Count, "slot added despite cancel");
+
+            var key = new FakeSecurityKey();
+            Fido2Unlock.Enroll(key, vault, mainKey, IntPtr.Zero);
+            key.CancelGetPrf = true;
+            Assert(Fido2Unlock.Unlock(key, vault, IntPtr.Zero) == null, "cancelled unlock returned a key");
+        }
+
+        private static void Fido2Unavailable()
+        {
+            var vault = MainKeyVault.CreateWithPassword("pw", out byte[] mainKey);
+
+            var unavailable = new FakeSecurityKey { Available = false };
+            AssertFido2Error(Fido2Error.NotSupported, () => Fido2Unlock.Enroll(unavailable, vault, mainKey, IntPtr.Zero), "enrol");
+
+            var linux = new LibFido2Authenticator();
+            Assert(!linux.IsAvailable, "Linux stub reports available");
+            AssertFido2Error(Fido2Error.NotSupported, () => linux.MakeCredential("rp", new byte[16], "u", IntPtr.Zero), "stub MakeCredential");
+            AssertFido2Error(Fido2Error.NotSupported, () => linux.GetPrfOutput("rp", new[] { new byte[16] }, new byte[32], IntPtr.Zero), "stub GetPrfOutput");
+            AssertFido2Error(Fido2Error.NotSupported, () => Fido2Unlock.Unlock(linux, vault, IntPtr.Zero), "unlock via stub");
+        }
+
+        private static void Fido2WithOtherSlots()
+        {
+            var key = new FakeSecurityKey();
+            var vault = MainKeyVault.CreateWithPassword("old", out byte[] mainKey);
+            byte[] helloSecret = EncryptionUtils.GetRandomBytes(256);
+            vault.AddSecretSlot("hello", new byte[] { 1 }, MainKeyVault.NewChallenge(), helloSecret, mainKey);
+            Fido2Unlock.Enroll(key, vault, mainKey, IntPtr.Zero);
+
+            vault.SetPassword("new", mainKey);
+            var reloaded = MainKeyVault.Deserialize(vault.Serialize());
+            AssertEqual(ToHex(mainKey), ToHex(Fido2Unlock.Unlock(key, reloaded, IntPtr.Zero)), "fido2 after password change");
+
+            reloaded.RemoveSecretSlots(Fido2Unlock.SLOT_TYPE);
+            Assert(!Fido2Unlock.HasSlots(reloaded), "fido2 slot not removed");
+            Assert(reloaded.TryUnlockWithSecret(reloaded.GetSecretSlots("hello").Single(), helloSecret, out _), "hello slot lost");
+            Assert(reloaded.TryUnlockWithPassword("new", out _), "password slot lost");
+        }
+
+        /// <summary>
+        /// Calls WebAuthNGetApiVersionNumber only; no credential operation and no UI.
+        /// </summary>
+        private static void Fido2PlatformAuthenticator()
+        {
+            var authenticator = Fido2Authenticators.ForCurrentPlatform();
+            AssertEqual("WebAuthnAuthenticator", authenticator.GetType().Name, "authenticator type on Windows");
+            Console.WriteLine($"      webauthn.dll supports PRF unlock (API >= 4): {authenticator.IsAvailable}");
+        }
+
+        private static void AssertFido2Error(Fido2Error expected, Action action, string what)
+        {
+            try
+            {
+                action();
+                Fail($"{what}: no Fido2Exception thrown");
+            }
+            catch (Fido2Exception e)
+            {
+                AssertEqual(expected, e.Error, what);
+            }
+        }
+
+        /// <summary>
+        /// Simulates a security key: each credential has a random secret, and the PRF output is
+        /// HMAC-SHA256(secret, PRF salt), as the CTAP2 hmac-secret extension computes it.
+        /// </summary>
+        private sealed class FakeSecurityKey : IFido2Authenticator
+        {
+            private readonly Dictionary<string, byte[]> _credentials = new Dictionary<string, byte[]>();
+
+            public bool Available { get; set; } = true;
+            public bool CancelMakeCredential { get; set; }
+            public bool CancelGetPrf { get; set; }
+            public int MakeCredentialCalls { get; private set; }
+            public int GetPrfCalls { get; private set; }
+            public int LastAllowListCount { get; private set; }
+            public string LastRpId { get; private set; }
+
+            public bool IsAvailable => Available;
+
+            public byte[] MakeCredential(string rpId, byte[] userId, string userName, IntPtr ownerWindow)
+            {
+                MakeCredentialCalls++;
+                LastRpId = rpId;
+                if (CancelMakeCredential)
+                    return null;
+
+                byte[] id = EncryptionUtils.GetRandomBytes(64);
+                _credentials[ToHex(id)] = EncryptionUtils.GetRandomBytes(32);
+                return id;
+            }
+
+            public Fido2PrfResult GetPrfOutput(string rpId, IList<byte[]> credentialIds, byte[] prfInput, IntPtr ownerWindow)
+            {
+                GetPrfCalls++;
+                LastAllowListCount = credentialIds.Count;
+                if (CancelGetPrf)
+                    return null;
+
+                byte[] id = credentialIds.FirstOrDefault(c => _credentials.ContainsKey(ToHex(c)));
+                if (id == null)
+                    return new Fido2PrfResult(EncryptionUtils.GetRandomBytes(64), EncryptionUtils.GetRandomBytes(32));
+
+                using (var hmac = new HMACSHA256(_credentials[ToHex(id)]))
+                    return new Fido2PrfResult(id, hmac.ComputeHash(Fido2Prf.ToHmacSecretSalt(prfInput)));
+            }
         }
 
         private static void Timing()

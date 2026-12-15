@@ -35,6 +35,7 @@ using System.Windows.Forms;
 using XenAdmin.Core;
 using XenAdmin.Dialogs.RestoreSession;
 using XenCenterLib;
+using XenCenterLib.Fido2;
 
 
 namespace XenAdmin.Dialogs.OptionsPages
@@ -57,6 +58,9 @@ namespace XenAdmin.Dialogs.OptionsPages
         private CheckBox _helloCheckBox;
         private bool _helloSupported;
 
+        private CheckBox _securityKeyCheckBox;
+        private Button _addSecurityKeyButton;
+
         /// <summary>
         /// Whether to save the server list on OK
         /// </summary>
@@ -67,6 +71,102 @@ namespace XenAdmin.Dialogs.OptionsPages
             InitializeComponent();
             saveStateLabel.Text = string.Format(saveStateLabel.Text, BrandManager.BrandConsole);
             AddHelloCheckBox();
+            AddSecurityKeyControls();
+        }
+
+        /// <summary>
+        /// Adds the security key checkbox and "add another key" button in a new row. Like the
+        /// Windows Hello checkbox, they stay hidden where security keys cannot be used, unless
+        /// security key slots already exist and so must remain removable.
+        /// </summary>
+        private void AddSecurityKeyControls()
+        {
+            _securityKeyCheckBox = new CheckBox
+            {
+                AutoSize = true,
+                AutoCheck = false,
+                Margin = requireMainPasswordCheckBox.Margin,
+                Text = UnlockStrings.Get("FIDO2_ALLOW_UNLOCK"),
+                UseVisualStyleBackColor = true,
+                Visible = false
+            };
+            _securityKeyCheckBox.Click += async (sender, e) => await SecurityKeyCheckBoxClickedAsync();
+
+            _addSecurityKeyButton = new Button
+            {
+                AutoSize = true,
+                Margin = changeMainPasswordButton.Margin,
+                Text = UnlockStrings.Get("FIDO2_ADD_KEY"),
+                UseVisualStyleBackColor = true,
+                Visible = false
+            };
+            _addSecurityKeyButton.Click += async (sender, e) => await EnrollSecurityKeyAsync();
+
+            tableLayoutPanel2.RowCount++;
+            tableLayoutPanel2.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            tableLayoutPanel2.Controls.Add(_securityKeyCheckBox, 0, tableLayoutPanel2.RowCount - 1);
+            tableLayoutPanel2.Controls.Add(_addSecurityKeyButton, 1, tableLayoutPanel2.RowCount - 1);
+        }
+
+        private int SecurityKeyCount => _vault?.GetSecretSlots(Fido2Unlock.SLOT_TYPE).Count ?? 0;
+
+        private void UpdateSecurityKeyControls()
+        {
+            bool passwordSet = requireMainPasswordCheckBox.Checked && _vault != null;
+            bool available = SecurityKey.IsAvailable;
+            int count = SecurityKeyCount;
+
+            _securityKeyCheckBox.Visible = available || count > 0;
+            _securityKeyCheckBox.Enabled = passwordSet && (available || count > 0);
+            _securityKeyCheckBox.Checked = passwordSet && count > 0;
+            _securityKeyCheckBox.Text = count > 1
+                ? string.Format(UnlockStrings.Get("FIDO2_ALLOW_UNLOCK_COUNT"), count)
+                : UnlockStrings.Get("FIDO2_ALLOW_UNLOCK");
+
+            _addSecurityKeyButton.Visible = _securityKeyCheckBox.Visible;
+            _addSecurityKeyButton.Enabled = passwordSet && available && count > 0;
+        }
+
+        private async Task SecurityKeyCheckBoxClickedAsync()
+        {
+            if (_vault == null || _mainKey == null)
+                return;
+
+            // Removing unlock methods needs no verification: the password slot remains
+            if (_securityKeyCheckBox.Checked)
+            {
+                _vault.RemoveSecretSlots(Fido2Unlock.SLOT_TYPE);
+                UpdateSecurityKeyControls();
+                return;
+            }
+
+            await EnrollSecurityKeyAsync();
+        }
+
+        private async Task EnrollSecurityKeyAsync()
+        {
+            if (_vault == null || _mainKey == null)
+                return;
+
+            tableLayoutPanel2.Enabled = false;
+            try
+            {
+                await SecurityKey.EnrollAsync(_vault, _mainKey, this);
+            }
+            catch (Exception ex)
+            {
+                log.Warn("Security key enrolment failed", ex);
+                using (var dlg = new WarningDialog(string.Format(UnlockStrings.Get("FIDO2_SETUP_FAILED"), ex.Message)))
+                    dlg.ShowDialog(this);
+            }
+            finally
+            {
+                if (!IsDisposed)
+                {
+                    tableLayoutPanel2.Enabled = true;
+                    UpdateSecurityKeyControls();
+                }
+            }
         }
 
         /// <summary>
@@ -95,20 +195,26 @@ namespace XenAdmin.Dialogs.OptionsPages
 
         private bool HasHelloSlot => _vault != null && _vault.GetSecretSlots(WindowsHello.SLOT_TYPE).Count > 0;
 
-        private void UpdateHelloCheckBox()
+        /// <summary>
+        /// Refreshes all quick unlock controls (Windows Hello and security keys) from the
+        /// page's current vault and password state.
+        /// </summary>
+        private void UpdateQuickUnlockControls()
         {
             bool passwordSet = requireMainPasswordCheckBox.Checked && _vault != null;
 
             _helloCheckBox.Visible = _helloSupported || HasHelloSlot;
             _helloCheckBox.Enabled = passwordSet && (_helloSupported || HasHelloSlot);
             _helloCheckBox.Checked = passwordSet && HasHelloSlot;
+
+            UpdateSecurityKeyControls();
         }
 
         private async Task DetectHelloSupportAsync()
         {
             _helloSupported = await WindowsHello.IsSupportedAsync();
             if (!IsDisposed)
-                UpdateHelloCheckBox();
+                UpdateQuickUnlockControls();
         }
 
         private async Task HelloCheckBoxClickedAsync()
@@ -120,7 +226,7 @@ namespace XenAdmin.Dialogs.OptionsPages
             if (_helloCheckBox.Checked)
             {
                 _vault.RemoveSecretSlots(WindowsHello.SLOT_TYPE);
-                UpdateHelloCheckBox();
+                UpdateQuickUnlockControls();
                 return;
             }
 
@@ -140,7 +246,7 @@ namespace XenAdmin.Dialogs.OptionsPages
                 if (!IsDisposed)
                 {
                     tableLayoutPanel2.Enabled = true;
-                    UpdateHelloCheckBox();
+                    UpdateQuickUnlockControls();
                 }
             }
         }
@@ -264,7 +370,7 @@ namespace XenAdmin.Dialogs.OptionsPages
                 }
             }
 
-            UpdateHelloCheckBox();
+            UpdateQuickUnlockControls();
         }
 
         private void saveStateCheckBox_Click(object sender, EventArgs e)
@@ -297,7 +403,7 @@ namespace XenAdmin.Dialogs.OptionsPages
                 changeMainPasswordButton.Enabled = requireMainPasswordCheckBox.Checked;
             }
 
-            UpdateHelloCheckBox();
+            UpdateQuickUnlockControls();
         }
 
         #endregion
@@ -324,7 +430,7 @@ namespace XenAdmin.Dialogs.OptionsPages
             requireMainPasswordCheckBox.Checked = reqPass && _vault != null && allowCredSave;
             changeMainPasswordButton.Enabled = reqPass && _vault != null && allowCredSave;
 
-            UpdateHelloCheckBox();
+            UpdateQuickUnlockControls();
             _ = DetectHelloSupportAsync();
         }
 

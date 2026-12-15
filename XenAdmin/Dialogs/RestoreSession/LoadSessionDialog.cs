@@ -29,10 +29,10 @@
  */
 
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Threading.Tasks;
 using System.Windows.Forms;
-using XenAdmin.Core;
 
 
 namespace XenAdmin.Dialogs.RestoreSession
@@ -41,24 +41,24 @@ namespace XenAdmin.Dialogs.RestoreSession
     {
         private static readonly log4net.ILog log = log4net.LogManager.GetLogger(System.Reflection.MethodBase.GetCurrentMethod().DeclaringType);
 
-        private readonly Func<Task<byte[]>> _unlockWithHello;
-        private readonly bool _startHelloOnShown;
-        private Button _helloButton;
+        private readonly IList<QuickUnlockMethod> _quickUnlockMethods;
+        private readonly bool _startOnShown;
+        private readonly List<Button> _quickUnlockButtons = new List<Button>();
 
         /// <param name="isRetry">Whether a previous unlock attempt failed</param>
-        /// <param name="unlockWithHello">Unlocks with Windows Hello, returning the main key or
-        /// null if the user cancelled; null if Windows Hello unlocking is not set up. It is
-        /// started automatically when the dialog first opens, unless this is a retry.</param>
-        public LoadSessionDialog(bool isRetry = false, Func<Task<byte[]>> unlockWithHello = null)
+        /// <param name="quickUnlockMethods">Ways to unlock other than the password, each shown
+        /// as a button. The first is started automatically when the dialog first opens,
+        /// unless this is a retry.</param>
+        public LoadSessionDialog(bool isRetry = false, IList<QuickUnlockMethod> quickUnlockMethods = null)
         {
             InitializeComponent();
             passwordFailure1.Visible = isRetry;
 
-            _unlockWithHello = unlockWithHello;
-            _startHelloOnShown = !isRetry;
+            _quickUnlockMethods = quickUnlockMethods ?? new QuickUnlockMethod[0];
+            _startOnShown = !isRetry;
 
-            if (_unlockWithHello != null)
-                AddHelloButton();
+            if (_quickUnlockMethods.Count > 0)
+                AddQuickUnlockButtons();
         }
 
         internal override string HelpName => "LoadSessionDialog";
@@ -66,45 +66,60 @@ namespace XenAdmin.Dialogs.RestoreSession
         public string Password => passBox.Text;
 
         /// <summary>
-        /// The main key, if the session was unlocked with Windows Hello rather than a password.
+        /// The main key, if the session was unlocked with a quick unlock method rather than a password.
         /// </summary>
         public byte[] MainKey { get; private set; }
 
         /// <summary>
-        /// The button sits in the empty bottom-left cell of the layout, beside OK and Cancel.
+        /// The buttons sit in the empty bottom-left cell of the layout, beside OK and Cancel.
         /// </summary>
-        private void AddHelloButton()
+        private void AddQuickUnlockButtons()
         {
-            _helloButton = new Button
+            var panel = new FlowLayoutPanel
             {
                 AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                WrapContents = false,
                 Anchor = AnchorStyles.Bottom | AnchorStyles.Left,
-                Margin = okButton.Margin,
-                Text = UnlockStrings.Get("WINDOWS_HELLO_USE"),
-                UseVisualStyleBackColor = true
+                Margin = new Padding(0)
             };
-            _helloButton.Click += async (sender, e) => await UnlockWithHelloAsync();
 
-            tableLayoutPanel1.Controls.Add(_helloButton, 0, 4);
-            tableLayoutPanel1.SetColumnSpan(_helloButton, 2);
+            foreach (var method in _quickUnlockMethods)
+            {
+                var button = new Button
+                {
+                    AutoSize = true,
+                    Margin = okButton.Margin,
+                    Text = method.ButtonText,
+                    UseVisualStyleBackColor = true
+                };
+                button.Click += async (sender, e) => await QuickUnlockAsync(method, button);
+
+                panel.Controls.Add(button);
+                _quickUnlockButtons.Add(button);
+            }
+
+            tableLayoutPanel1.Controls.Add(panel, 0, 4);
+            tableLayoutPanel1.SetColumnSpan(panel, 2);
         }
 
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
 
-            if (_helloButton != null && _startHelloOnShown)
-                BeginInvoke(new Action(async () => await UnlockWithHelloAsync()));
+            if (_quickUnlockMethods.Count > 0 && _startOnShown)
+                BeginInvoke(new Action(async () => await QuickUnlockAsync(_quickUnlockMethods[0], _quickUnlockButtons[0])));
         }
 
-        private async Task UnlockWithHelloAsync()
+        private async Task QuickUnlockAsync(QuickUnlockMethod method, Button button)
         {
-            _helloButton.Enabled = false;
-            _helloButton.Text = UnlockStrings.Get("WINDOWS_HELLO_WAITING");
+            foreach (var b in _quickUnlockButtons)
+                b.Enabled = false;
+            button.Text = method.WaitingText;
 
             try
             {
-                byte[] mainKey = await _unlockWithHello();
+                byte[] mainKey = await method.Unlock(this);
                 if (IsDisposed)
                     return;
 
@@ -117,16 +132,17 @@ namespace XenAdmin.Dialogs.RestoreSession
             }
             catch (Exception ex)
             {
-                log.Warn("Windows Hello unlock failed", ex);
+                log.Warn($"Quick unlock with '{method.ButtonText}' failed", ex);
                 if (IsDisposed)
                     return;
 
-                using (var dlg = new WarningDialog(string.Format(UnlockStrings.Get("WINDOWS_HELLO_UNLOCK_FAILED"), ex.Message)))
+                using (var dlg = new WarningDialog(string.Format(method.FailedFormat, ex.Message)))
                     dlg.ShowDialog(this);
             }
 
-            _helloButton.Text = UnlockStrings.Get("WINDOWS_HELLO_USE");
-            _helloButton.Enabled = true;
+            button.Text = method.ButtonText;
+            foreach (var b in _quickUnlockButtons)
+                b.Enabled = true;
             passBox.Focus();
         }
 
@@ -144,5 +160,28 @@ namespace XenAdmin.Dialogs.RestoreSession
                 Location = new Point((s.Bounds.Width - Width) / 2, (s.Bounds.Height - Height) / 2);
             }
         }
+    }
+
+    /// <summary>
+    /// A way to unlock the saved session without typing the password, such as Windows Hello
+    /// or a security key.
+    /// </summary>
+    public sealed class QuickUnlockMethod
+    {
+        /// <param name="unlock">Recovers the main key, or returns null if the user cancelled;
+        /// throws with a user-facing message on failure. Receives the dialog as owner window.</param>
+        /// <param name="failedFormat">Message shown on failure; {0} is the exception message</param>
+        public QuickUnlockMethod(string buttonText, string waitingText, string failedFormat, Func<IWin32Window, Task<byte[]>> unlock)
+        {
+            ButtonText = buttonText;
+            WaitingText = waitingText;
+            FailedFormat = failedFormat;
+            Unlock = unlock;
+        }
+
+        public string ButtonText { get; }
+        public string WaitingText { get; }
+        public string FailedFormat { get; }
+        public Func<IWin32Window, Task<byte[]>> Unlock { get; }
     }
 }

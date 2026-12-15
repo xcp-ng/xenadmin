@@ -15288,4 +15288,41 @@ Do you want to synchronize immediately?</value>
   <data name="WINDOWS_HELLO_ERROR_STATUS" xml:space="preserve">
     <value>Windows Hello returned: {0}</value>
   </data>
+  <data name="FIDO2_ALLOW_UNLOCK" xml:space="preserve">
+    <value>Allow unlocking with a FIDO2 &amp;security key</value>
+  </data>
+  <data name="FIDO2_ALLOW_UNLOCK_COUNT" xml:space="preserve">
+    <value>Allow unlocking with a FIDO2 &amp;security key ({0} set up)</value>
+  </data>
+  <data name="FIDO2_ADD_KEY" xml:space="preserve">
+    <value>&amp;Add another key...</value>
+  </data>
+  <data name="FIDO2_USE" xml:space="preserve">
+    <value>Use &amp;security key</value>
+  </data>
+  <data name="FIDO2_WAITING" xml:space="preserve">
+    <value>Waiting for security key...</value>
+  </data>
+  <data name="FIDO2_SETUP_FAILED" xml:space="preserve">
+    <value>The security key could not be set up for unlocking.
+
+{0}</value>
+  </data>
+  <data name="FIDO2_UNLOCK_FAILED" xml:space="preserve">
+    <value>The security key could not unlock your saved session. Enter your main password instead.
+
+{0}</value>
+  </data>
+  <data name="FIDO2_NO_HMAC_SECRET" xml:space="preserve">
+    <value>This security key does not support the hmac-secret extension, which is required to unlock with it.</value>
+  </data>
+  <data name="FIDO2_NO_MATCH" xml:space="preserve">
+    <value>The security key was verified, but it does not match any key set up for this saved session.</value>
+  </data>
+  <data name="FIDO2_NOT_SUPPORTED" xml:space="preserve">
+    <value>Security keys cannot be used for unlocking on this system.</value>
+  </data>
+  <data name="FIDO2_ERROR" xml:space="preserve">
+    <value>The security key operation failed: {0}</value>
+  </data>
 </root>
