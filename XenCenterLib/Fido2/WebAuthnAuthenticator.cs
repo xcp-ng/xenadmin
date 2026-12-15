@@ -31,7 +31,9 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 
 namespace XenCenterLib.Fido2
 {
@@ -56,20 +58,40 @@ namespace XenCenterLib.Fido2
 
         private const uint MAKE_CREDENTIAL_OPTIONS_VERSION_3 = 3;
         private const uint GET_ASSERTION_OPTIONS_VERSION_6 = 6;
+        private const uint CREDENTIAL_ATTESTATION_VERSION_3 = 3;
         private const uint ASSERTION_VERSION_3 = 3;
 
         private const uint AUTHENTICATOR_ATTACHMENT_CROSS_PLATFORM = 2;
         private const uint USER_VERIFICATION_REQUIREMENT_REQUIRED = 1;
         private const uint ATTESTATION_CONVEYANCE_PREFERENCE_NONE = 1;
+        private const uint CRED_PROTECT_USER_VERIFICATION_REQUIRED = 3;
         private const int COSE_ALGORITHM_ECDSA_P256_WITH_SHA256 = -7;
         private const int HMAC_SECRET_LENGTH = 32;
+
+        private const uint CTAP_TRANSPORT_INTERNAL = 0x10;
+        private const uint CTAP_TRANSPORT_HYBRID = 0x20;
+
+        /// <summary>Authenticator data: SHA-256 of the RP ID, then the flags byte.</summary>
+        private const int AUTHENTICATOR_DATA_FLAGS_OFFSET = 32;
+        private const int AUTHENTICATOR_DATA_MIN_LENGTH = 37;
+        private const byte FLAG_USER_PRESENT = 0x01;
+        private const byte FLAG_USER_VERIFIED = 0x04;
 
         private const string CREDENTIAL_TYPE_PUBLIC_KEY = "public-key";
         private const string HASH_ALGORITHM_SHA_256 = "SHA-256";
         private const string EXTENSION_HMAC_SECRET = "hmac-secret";
+        private const string EXTENSION_CRED_PROTECT = "credProtect";
 
         /// <summary>NTE_USER_CANCELLED: the user closed the Windows Security dialog.</summary>
         private const int NTE_USER_CANCELLED = unchecked((int)0x80090036);
+        /// <summary>HRESULT_FROM_WIN32(ERROR_CANCELLED): the operation was cancelled.</summary>
+        private const int HR_ERROR_CANCELLED = unchecked((int)0x800704C7);
+        /// <summary>HRESULT_FROM_WIN32(ERROR_TIMEOUT): the user did not respond in time.</summary>
+        private const int HR_ERROR_TIMEOUT = unchecked((int)0x800705B4);
+        /// <summary>NTE_EXISTS: the key holds a credential from the exclude list.</summary>
+        private const int NTE_EXISTS = unchecked((int)0x8009000F);
+        /// <summary>NTE_NOT_FOUND: the key holds none of the allowed credentials.</summary>
+        private const int NTE_NOT_FOUND = unchecked((int)0x80090011);
 
         private bool? _isAvailable;
 
@@ -93,9 +115,12 @@ namespace XenCenterLib.Fido2
             }
         }
 
-        public byte[] MakeCredential(string rpId, byte[] userId, string userName, IntPtr ownerWindow)
+        public byte[] MakeCredential(string rpId, byte[] userId, string userName, IList<byte[]> excludeCredentialIds,
+            IntPtr ownerWindow, CancellationToken cancellationToken)
         {
             CheckAvailable();
+            if (cancellationToken.IsCancellationRequested)
+                return null;
 
             using (var mem = new NativeMemory())
             {
@@ -127,18 +152,35 @@ namespace XenCenterLib.Fido2
                     pCredentialParameters = mem.Struct(coseParameter)
                 };
 
-                var hmacSecretExtension = new Extension
+                var extensions = new[]
                 {
-                    pwszExtensionIdentifier = mem.String(EXTENSION_HMAC_SECRET),
-                    cbExtension = sizeof(int),
-                    pvExtension = mem.Bytes(BitConverter.GetBytes(1)) // BOOL TRUE
+                    new Extension
+                    {
+                        pwszExtensionIdentifier = mem.String(EXTENSION_HMAC_SECRET),
+                        cbExtension = sizeof(int),
+                        pvExtension = mem.Bytes(BitConverter.GetBytes(1)) // BOOL TRUE
+                    },
+                    // The key itself then refuses to use the credential without the PIN. Not
+                    // required, so keys without credProtect still enrol: GetPrfOutput checks
+                    // user verification on every assertion regardless.
+                    new Extension
+                    {
+                        pwszExtensionIdentifier = mem.String(EXTENSION_CRED_PROTECT),
+                        cbExtension = (uint)Marshal.SizeOf<CredProtectExtensionIn>(),
+                        pvExtension = mem.Struct(new CredProtectExtensionIn
+                        {
+                            dwCredProtect = CRED_PROTECT_USER_VERIFICATION_REQUIRED,
+                            bRequireCredProtect = 0
+                        })
+                    }
                 };
 
                 var options = new MakeCredentialOptionsV3
                 {
                     dwVersion = MAKE_CREDENTIAL_OPTIONS_VERSION_3,
                     dwTimeoutMilliseconds = TIMEOUT_MS,
-                    Extensions = new Extensions { cExtensions = 1, pExtensions = mem.Struct(hmacSecretExtension) },
+                    CredentialList = CredentialsFor(mem, excludeCredentialIds),
+                    Extensions = new Extensions { cExtensions = (uint)extensions.Length, pExtensions = mem.StructArray(extensions) },
                     dwAuthenticatorAttachment = AUTHENTICATOR_ATTACHMENT_CROSS_PLATFORM,
                     bRequireResidentKey = 0,
                     dwUserVerificationRequirement = USER_VERIFICATION_REQUIREMENT_REQUIRED,
@@ -147,17 +189,42 @@ namespace XenCenterLib.Fido2
 
                 var clientData = ClientData(mem, "webauthn.create");
 
-                int hr = WebAuthNAuthenticatorMakeCredential(ownerWindow,
-                    mem.Struct(rp), mem.Struct(user), mem.Struct(coseParameters),
-                    mem.Struct(clientData), mem.Struct(options), out IntPtr attestationPtr);
+                int hr;
+                IntPtr attestationPtr;
+                using (RegisterCancellation(mem, cancellationToken, out options.pCancellationId))
+                {
+                    hr = WebAuthNAuthenticatorMakeCredential(ownerWindow,
+                        mem.Struct(rp), mem.Struct(user), mem.Struct(coseParameters),
+                        mem.Struct(clientData), mem.Struct(options), out attestationPtr);
+                }
 
                 try
                 {
-                    if (hr == NTE_USER_CANCELLED)
+                    if (IsCancelled(hr))
                         return null;
+                    if (hr == NTE_EXISTS)
+                        throw new Fido2Exception(Fido2Error.AlreadyEnrolled);
                     CheckResult(hr);
 
-                    var attestation = Marshal.PtrToStructure<CredentialAttestationV1>(attestationPtr);
+                    if (attestationPtr == IntPtr.Zero)
+                        throw new Fido2Exception(Fido2Error.Failed, "Windows returned no credential.");
+
+                    uint version = (uint)Marshal.ReadInt32(attestationPtr);
+                    if (version < CREDENTIAL_ATTESTATION_VERSION_3)
+                    {
+                        var v1 = Marshal.PtrToStructure<CredentialAttestationV1>(attestationPtr);
+                        return Copy(v1.pbCredentialId, v1.cbCredentialId);
+                    }
+
+                    var attestation = Marshal.PtrToStructure<CredentialAttestationV3>(attestationPtr);
+
+                    if ((attestation.dwUsedTransport & (CTAP_TRANSPORT_INTERNAL | CTAP_TRANSPORT_HYBRID)) != 0)
+                        throw new Fido2Exception(Fido2Error.NotSecurityKey);
+
+                    // Reported before the second prompt, so an unsuitable key costs one touch, not two
+                    if (ExtensionResult(attestation.Extensions, EXTENSION_HMAC_SECRET) == 0)
+                        throw new Fido2Exception(Fido2Error.NoHmacSecret);
+
                     return Copy(attestation.pbCredentialId, attestation.cbCredentialId);
                 }
                 finally
@@ -168,24 +235,15 @@ namespace XenCenterLib.Fido2
             }
         }
 
-        public Fido2PrfResult GetPrfOutput(string rpId, IList<byte[]> credentialIds, byte[] prfInput, IntPtr ownerWindow)
+        public Fido2PrfResult GetPrfOutput(string rpId, IList<byte[]> credentialIds, byte[] prfInput,
+            IntPtr ownerWindow, CancellationToken cancellationToken)
         {
             CheckAvailable();
+            if (cancellationToken.IsCancellationRequested)
+                return null;
 
             using (var mem = new NativeMemory())
             {
-                var credentials = new Credential[credentialIds.Count];
-                for (int i = 0; i < credentials.Length; i++)
-                {
-                    credentials[i] = new Credential
-                    {
-                        dwVersion = 1,
-                        cbId = (uint)credentialIds[i].Length,
-                        pbId = mem.Bytes(credentialIds[i]),
-                        pwszCredentialType = mem.String(CREDENTIAL_TYPE_PUBLIC_KEY)
-                    };
-                }
-
                 var salt = new HmacSecretSalt
                 {
                     cbFirst = (uint)prfInput.Length,
@@ -200,7 +258,7 @@ namespace XenCenterLib.Fido2
                 {
                     dwVersion = GET_ASSERTION_OPTIONS_VERSION_6,
                     dwTimeoutMilliseconds = TIMEOUT_MS,
-                    CredentialList = new Credentials { cCredentials = (uint)credentials.Length, pCredentials = mem.StructArray(credentials) },
+                    CredentialList = CredentialsFor(mem, credentialIds),
                     dwAuthenticatorAttachment = AUTHENTICATOR_ATTACHMENT_CROSS_PLATFORM,
                     dwUserVerificationRequirement = USER_VERIFICATION_REQUIREMENT_REQUIRED,
                     pHmacSecretSaltValues = mem.Struct(saltValues)
@@ -208,20 +266,32 @@ namespace XenCenterLib.Fido2
 
                 var clientData = ClientData(mem, "webauthn.get");
 
-                int hr = WebAuthNAuthenticatorGetAssertion(ownerWindow, rpId,
-                    mem.Struct(clientData), mem.Struct(options), out IntPtr assertionPtr);
+                int hr;
+                IntPtr assertionPtr;
+                using (RegisterCancellation(mem, cancellationToken, out options.pCancellationId))
+                {
+                    hr = WebAuthNAuthenticatorGetAssertion(ownerWindow, rpId,
+                        mem.Struct(clientData), mem.Struct(options), out assertionPtr);
+                }
 
                 try
                 {
-                    if (hr == NTE_USER_CANCELLED)
+                    if (IsCancelled(hr))
                         return null;
+                    if (hr == NTE_NOT_FOUND)
+                        throw new Fido2Exception(Fido2Error.NoMatchingSlot);
                     CheckResult(hr);
+
+                    if (assertionPtr == IntPtr.Zero)
+                        throw new Fido2Exception(Fido2Error.Failed, "Windows returned no assertion.");
 
                     uint version = (uint)Marshal.ReadInt32(assertionPtr);
                     if (version < ASSERTION_VERSION_3)
                         throw new Fido2Exception(Fido2Error.NoHmacSecret);
 
                     var assertion = Marshal.PtrToStructure<AssertionV3>(assertionPtr);
+                    CheckAuthenticatorData(assertion.pbAuthenticatorData, assertion.cbAuthenticatorData, rpId);
+
                     if (assertion.pHmacSecret == IntPtr.Zero)
                         throw new Fido2Exception(Fido2Error.NoHmacSecret);
 
@@ -247,10 +317,18 @@ namespace XenCenterLib.Fido2
                 throw new Fido2Exception(Fido2Error.NotSupported);
         }
 
+        private static bool IsCancelled(int hr)
+        {
+            return hr == NTE_USER_CANCELLED || hr == HR_ERROR_CANCELLED;
+        }
+
         private static void CheckResult(int hr)
         {
             if (hr >= 0)
                 return;
+
+            if (hr == HR_ERROR_TIMEOUT)
+                throw new Fido2Exception(Fido2Error.TimedOut);
 
             string name = null;
             try
@@ -282,6 +360,89 @@ namespace XenCenterLib.Fido2
                 pbClientDataJSON = mem.Bytes(json),
                 pwszHashAlgId = mem.String(HASH_ALGORITHM_SHA_256)
             };
+        }
+
+        /// <summary>
+        /// Lets <paramref name="cancellationToken"/> close the Windows Security dialog of the
+        /// operation that is given <paramref name="cancellationId"/>.
+        /// </summary>
+        /// <returns>The registration, to dispose once the operation returns; null if the token
+        /// cannot be cancelled or Windows gave no cancellation ID</returns>
+        private static IDisposable RegisterCancellation(NativeMemory mem, CancellationToken cancellationToken, out IntPtr cancellationId)
+        {
+            cancellationId = IntPtr.Zero;
+            if (!cancellationToken.CanBeCanceled || WebAuthNGetCancellationId(out Guid id) < 0)
+                return null;
+
+            cancellationId = mem.Struct(id);
+            return cancellationToken.Register(() => WebAuthNCancelCurrentOperation(ref id));
+        }
+
+        private static Credentials CredentialsFor(NativeMemory mem, IList<byte[]> credentialIds)
+        {
+            if (credentialIds == null || credentialIds.Count == 0)
+                return new Credentials();
+
+            var credentials = new Credential[credentialIds.Count];
+            for (int i = 0; i < credentials.Length; i++)
+            {
+                credentials[i] = new Credential
+                {
+                    dwVersion = 1,
+                    cbId = (uint)credentialIds[i].Length,
+                    pbId = mem.Bytes(credentialIds[i]),
+                    pwszCredentialType = mem.String(CREDENTIAL_TYPE_PUBLIC_KEY)
+                };
+            }
+
+            return new Credentials { cCredentials = (uint)credentials.Length, pCredentials = mem.StructArray(credentials) };
+        }
+
+        /// <summary>
+        /// The BOOL or DWORD output of the named extension, or null if Windows did not report it.
+        /// </summary>
+        private static int? ExtensionResult(Extensions extensions, string identifier)
+        {
+            int size = Marshal.SizeOf<Extension>();
+            for (int i = 0; i < extensions.cExtensions && extensions.pExtensions != IntPtr.Zero; i++)
+            {
+                var extension = Marshal.PtrToStructure<Extension>(extensions.pExtensions + i * size);
+                if (extension.pwszExtensionIdentifier != IntPtr.Zero &&
+                    Marshal.PtrToStringUni(extension.pwszExtensionIdentifier) == identifier &&
+                    extension.pvExtension != IntPtr.Zero && extension.cbExtension >= sizeof(int))
+                {
+                    return Marshal.ReadInt32(extension.pvExtension);
+                }
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// Checks the assertion is for <paramref name="rpId"/> and that the key verified the
+        /// user. Without user verification the key's hmac-secret output is a different value,
+        /// one that anyone holding the key can obtain without its PIN.
+        /// </summary>
+        private static void CheckAuthenticatorData(IntPtr data, uint length, string rpId)
+        {
+            if (data == IntPtr.Zero || length < AUTHENTICATOR_DATA_MIN_LENGTH)
+                throw new Fido2Exception(Fido2Error.Failed, "The security key returned invalid authenticator data.");
+
+            byte[] authenticatorData = Copy(data, length);
+
+            byte[] rpIdHash;
+            using (var sha = SHA256.Create())
+                rpIdHash = sha.ComputeHash(Encoding.UTF8.GetBytes(rpId));
+
+            for (int i = 0; i < rpIdHash.Length; i++)
+            {
+                if (authenticatorData[i] != rpIdHash[i])
+                    throw new Fido2Exception(Fido2Error.Failed, "The security key answered for a different relying party.");
+            }
+
+            byte flags = authenticatorData[AUTHENTICATOR_DATA_FLAGS_OFFSET];
+            if ((flags & (FLAG_USER_PRESENT | FLAG_USER_VERIFIED)) != (FLAG_USER_PRESENT | FLAG_USER_VERIFIED))
+                throw new Fido2Exception(Fido2Error.NoUserVerification);
         }
 
         private static byte[] Copy(IntPtr source, uint length)
@@ -503,6 +664,35 @@ namespace XenCenterLib.Fido2
             public IntPtr pbCredentialId;
         }
 
+        /// <summary>WEBAUTHN_CREDENTIAL_ATTESTATION up to VERSION_3; read only when dwVersion &gt;= 3.</summary>
+        [StructLayout(LayoutKind.Sequential)]
+        private struct CredentialAttestationV3
+        {
+            public uint dwVersion;
+            public IntPtr pwszFormatType;
+            public uint cbAuthenticatorData;
+            public IntPtr pbAuthenticatorData;
+            public uint cbAttestation;
+            public IntPtr pbAttestation;
+            public uint dwAttestationDecodeType;
+            public IntPtr pvAttestationDecode;
+            public uint cbAttestationObject;
+            public IntPtr pbAttestationObject;
+            public uint cbCredentialId;
+            public IntPtr pbCredentialId;
+            // VERSION_2
+            public Extensions Extensions;
+            // VERSION_3
+            public uint dwUsedTransport;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct CredProtectExtensionIn
+        {
+            public uint dwCredProtect;
+            public int bRequireCredProtect;
+        }
+
         /// <summary>WEBAUTHN_ASSERTION up to VERSION_3; read only when dwVersion &gt;= 3.</summary>
         [StructLayout(LayoutKind.Sequential)]
         private struct AssertionV3
@@ -545,6 +735,12 @@ namespace XenCenterLib.Fido2
 
         [DllImport("webauthn.dll")]
         private static extern IntPtr WebAuthNGetErrorName(int hr);
+
+        [DllImport("webauthn.dll")]
+        private static extern int WebAuthNGetCancellationId(out Guid pCancellationId);
+
+        [DllImport("webauthn.dll")]
+        private static extern int WebAuthNCancelCurrentOperation(ref Guid pCancellationId);
 
         #endregion
     }

@@ -29,6 +29,7 @@
  */
 
 using System;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using XenCenterLib;
@@ -52,12 +53,13 @@ namespace XenAdmin.Core
         /// </summary>
         /// <returns>False if the user cancelled</returns>
         /// <exception cref="SecurityKeyException">With a message for the user</exception>
-        public static async Task<bool> EnrollAsync(MainKeyVault vault, byte[] mainKey, IWin32Window owner)
+        public static async Task<bool> EnrollAsync(MainKeyVault vault, byte[] mainKey, IWin32Window owner,
+            CancellationToken cancellationToken = default)
         {
             IntPtr hwnd = owner?.Handle ?? IntPtr.Zero;
             try
             {
-                return await Task.Run(() => Fido2Unlock.Enroll(Authenticator, vault, mainKey, hwnd));
+                return await Task.Run(() => Fido2Unlock.Enroll(Authenticator, vault, mainKey, hwnd, cancellationToken));
             }
             catch (Fido2Exception e)
             {
@@ -65,14 +67,15 @@ namespace XenAdmin.Core
             }
         }
 
-        /// <returns>The main key, or null if the user cancelled</returns>
+        /// <returns>The main key, or null if the user cancelled or <paramref name="cancellationToken"/> was cancelled</returns>
         /// <exception cref="SecurityKeyException">With a message for the user</exception>
-        public static async Task<byte[]> UnlockAsync(MainKeyVault vault, IWin32Window owner)
+        public static async Task<byte[]> UnlockAsync(MainKeyVault vault, IWin32Window owner,
+            CancellationToken cancellationToken = default)
         {
             IntPtr hwnd = owner?.Handle ?? IntPtr.Zero;
             try
             {
-                return await Task.Run(() => Fido2Unlock.Unlock(Authenticator, vault, hwnd));
+                return await Task.Run(() => Fido2Unlock.Unlock(Authenticator, vault, hwnd, cancellationToken));
             }
             catch (Fido2Exception e)
             {
@@ -90,6 +93,14 @@ namespace XenAdmin.Core
                     return UnlockStrings.Get("FIDO2_NO_HMAC_SECRET");
                 case Fido2Error.NoMatchingSlot:
                     return UnlockStrings.Get("FIDO2_NO_MATCH");
+                case Fido2Error.NoUserVerification:
+                    return UnlockStrings.Get("FIDO2_NO_USER_VERIFICATION");
+                case Fido2Error.AlreadyEnrolled:
+                    return UnlockStrings.Get("FIDO2_ALREADY_ENROLLED");
+                case Fido2Error.NotSecurityKey:
+                    return UnlockStrings.Get("FIDO2_NOT_SECURITY_KEY");
+                case Fido2Error.TimedOut:
+                    return UnlockStrings.Get("FIDO2_TIMED_OUT");
                 default:
                     return string.Format(UnlockStrings.Get("FIDO2_ERROR"), e.Message);
             }

@@ -35,6 +35,7 @@ using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using XenCenterLib;
 using XenCenterLib.Fido2;
 
@@ -79,6 +80,8 @@ namespace MainKeyVaultTests
             Run("FIDO2: cancelling enrolment or unlock changes nothing", Fido2Cancel);
             Run("FIDO2: unavailable authenticator and Linux stub", Fido2Unavailable);
             Run("FIDO2: slots coexist with Hello and password changes", Fido2WithOtherSlots);
+            Run("FIDO2: enrolment refuses a re-enrolled key, a mismatched answer and a cancelled token", Fido2EnrolmentChecks);
+            Run("Vault: one password slot tried, iteration cap, credential ID bounds, single-slot removal", VaultHardening);
             Run("FIDO2: platform authenticator for this OS", Fido2PlatformAuthenticator);
             Run("Timing: one PBKDF2 derivation at 600,000 iterations", Timing);
 
@@ -518,8 +521,8 @@ namespace MainKeyVaultTests
 
             var linux = new LibFido2Authenticator();
             Assert(!linux.IsAvailable, "Linux stub reports available");
-            AssertFido2Error(Fido2Error.NotSupported, () => linux.MakeCredential("rp", new byte[16], "u", IntPtr.Zero), "stub MakeCredential");
-            AssertFido2Error(Fido2Error.NotSupported, () => linux.GetPrfOutput("rp", new[] { new byte[16] }, new byte[32], IntPtr.Zero), "stub GetPrfOutput");
+            AssertFido2Error(Fido2Error.NotSupported, () => linux.MakeCredential("rp", new byte[16], "u", new byte[0][], IntPtr.Zero, CancellationToken.None), "stub MakeCredential");
+            AssertFido2Error(Fido2Error.NotSupported, () => linux.GetPrfOutput("rp", new[] { new byte[16] }, new byte[32], IntPtr.Zero, CancellationToken.None), "stub GetPrfOutput");
             AssertFido2Error(Fido2Error.NotSupported, () => Fido2Unlock.Unlock(linux, vault, IntPtr.Zero), "unlock via stub");
         }
 
@@ -539,6 +542,70 @@ namespace MainKeyVaultTests
             Assert(!Fido2Unlock.HasSlots(reloaded), "fido2 slot not removed");
             Assert(reloaded.TryUnlockWithSecret(reloaded.GetSecretSlots("hello").Single(), helloSecret, out _), "hello slot lost");
             Assert(reloaded.TryUnlockWithPassword("new", out _), "password slot lost");
+        }
+
+        private static void Fido2EnrolmentChecks()
+        {
+            var vault = MainKeyVault.CreateWithPassword("pw", out byte[] mainKey);
+
+            var key = new FakeSecurityKey();
+            Fido2Unlock.Enroll(key, vault, mainKey, IntPtr.Zero);
+            AssertFido2Error(Fido2Error.AlreadyEnrolled, () => Fido2Unlock.Enroll(key, vault, mainKey, IntPtr.Zero), "second enrolment of one key");
+            AssertEqual(1, vault.GetSecretSlots(Fido2Unlock.SLOT_TYPE).Count, "slots after refused enrolment");
+
+            var mismatched = new FakeSecurityKey { AnswerWithUnknownCredential = true };
+            AssertFido2Error(Fido2Error.Failed, () => Fido2Unlock.Enroll(mismatched, vault, mainKey, IntPtr.Zero), "assertion from another credential");
+            AssertEqual(1, vault.GetSecretSlots(Fido2Unlock.SLOT_TYPE).Count, "slot added from another credential");
+
+            using (var cancelled = new CancellationTokenSource())
+            {
+                cancelled.Cancel();
+                Assert(!Fido2Unlock.Enroll(new FakeSecurityKey(), vault, mainKey, IntPtr.Zero, cancelled.Token), "cancelled token enrolled");
+                Assert(Fido2Unlock.Unlock(key, vault, IntPtr.Zero, cancelled.Token) == null, "cancelled token unlocked");
+            }
+        }
+
+        private static void VaultHardening()
+        {
+            // Only the first password slot is tried
+            var first = MainKeyVault.CreateWithPassword("first", out _).Serialize();
+            var second = MainKeyVault.CreateWithPassword("second", out _).Serialize();
+            var twoPasswords = MainKeyVault.Deserialize(first.Concat(second).ToArray());
+            Assert(twoPasswords.TryUnlockWithPassword("first", out _), "first password slot");
+            Assert(!twoPasswords.TryUnlockWithPassword("second", out _), "second password slot was tried");
+
+            // Iteration counts above the cap are refused without deriving
+            var f = first[0].Split('$');
+            var tooMany = MainKeyVault.Deserialize(new[] { Join(f[0], f[1], "2000001", f[3], f[4]) });
+            var sw = Stopwatch.StartNew();
+            Assert(!tooMany.TryUnlockWithPassword("first", out _), "slot above the iteration cap unlocked");
+            Assert(sw.ElapsedMilliseconds < 500, "slot above the iteration cap was derived");
+
+            // Credential ID bounds
+            var vault = MainKeyVault.CreateWithPassword("pw", out byte[] mainKey);
+            byte[] secret = EncryptionUtils.GetRandomBytes(32);
+            AssertThrows<ArgumentException>(() => vault.AddSecretSlot("hello", new byte[1024], MainKeyVault.NewChallenge(), secret, mainKey), "1024-byte credential id");
+            var oversized = MainKeyVault.Deserialize(vault.Serialize().Concat(new[]
+            {
+                Join("hello", "hkdf-sha256", Convert.ToBase64String(new byte[1024]), Convert.ToBase64String(new byte[32]), Convert.ToBase64String(new byte[64])),
+                Join("hello", "hkdf-sha256", "", Convert.ToBase64String(new byte[32]), Convert.ToBase64String(new byte[64]))
+            }).ToArray());
+            AssertEqual(0, oversized.GetSecretSlots("hello").Count, "oversized or empty credential id listed");
+            AssertEqual(2, oversized.SecretSlotCount, "secret slot count including unreadable slots");
+
+            // Removing one credential's slot keeps the others
+            vault.AddSecretSlot("hello", new byte[] { 1 }, MainKeyVault.NewChallenge(), secret, mainKey);
+            vault.AddSecretSlot("hello", new byte[] { 2 }, MainKeyVault.NewChallenge(), secret, mainKey);
+            vault.RemoveSecretSlot("hello", new byte[] { 1 });
+            AssertEqual(1, vault.GetSecretSlots("hello").Count, "slots after removing one");
+            AssertEqual(2, (int)vault.GetSecretSlots("hello").Single().CredentialId[0], "wrong slot removed");
+            AssertEqual(1, vault.SecretSlotCount, "secret slot count");
+
+            // A password that cannot be NFC-normalized still derives a stable key
+            byte[] salt = EncryptionUtils.GetRandomBytes(16);
+            string unpaired = "pass\uD800word";
+            AssertEqual(ToHex(EncryptionUtils.DeriveKeyFromPassword(unpaired, salt, 10, 32)),
+                ToHex(EncryptionUtils.DeriveKeyFromPassword(unpaired, salt, 10, 32)), "unnormalizable password key");
         }
 
         /// <summary>
@@ -575,6 +642,7 @@ namespace MainKeyVaultTests
             public bool Available { get; set; } = true;
             public bool CancelMakeCredential { get; set; }
             public bool CancelGetPrf { get; set; }
+            public bool AnswerWithUnknownCredential { get; set; }
             public int MakeCredentialCalls { get; private set; }
             public int GetPrfCalls { get; private set; }
             public int LastAllowListCount { get; private set; }
@@ -582,24 +650,30 @@ namespace MainKeyVaultTests
 
             public bool IsAvailable => Available;
 
-            public byte[] MakeCredential(string rpId, byte[] userId, string userName, IntPtr ownerWindow)
+            public byte[] MakeCredential(string rpId, byte[] userId, string userName, IList<byte[]> excludeCredentialIds,
+                IntPtr ownerWindow, CancellationToken cancellationToken)
             {
                 MakeCredentialCalls++;
                 LastRpId = rpId;
-                if (CancelMakeCredential)
+                if (CancelMakeCredential || cancellationToken.IsCancellationRequested)
                     return null;
+                if (excludeCredentialIds.Any(c => _credentials.ContainsKey(ToHex(c))))
+                    throw new Fido2Exception(Fido2Error.AlreadyEnrolled);
 
                 byte[] id = EncryptionUtils.GetRandomBytes(64);
                 _credentials[ToHex(id)] = EncryptionUtils.GetRandomBytes(32);
                 return id;
             }
 
-            public Fido2PrfResult GetPrfOutput(string rpId, IList<byte[]> credentialIds, byte[] prfInput, IntPtr ownerWindow)
+            public Fido2PrfResult GetPrfOutput(string rpId, IList<byte[]> credentialIds, byte[] prfInput,
+                IntPtr ownerWindow, CancellationToken cancellationToken)
             {
                 GetPrfCalls++;
                 LastAllowListCount = credentialIds.Count;
-                if (CancelGetPrf)
+                if (CancelGetPrf || cancellationToken.IsCancellationRequested)
                     return null;
+                if (AnswerWithUnknownCredential)
+                    return new Fido2PrfResult(EncryptionUtils.GetRandomBytes(64), EncryptionUtils.GetRandomBytes(32));
 
                 byte[] id = credentialIds.FirstOrDefault(c => _credentials.ContainsKey(ToHex(c)));
                 if (id == null)

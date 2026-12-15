@@ -30,6 +30,7 @@
 
 using System;
 using System.Linq;
+using System.Threading;
 
 namespace XenCenterLib.Fido2
 {
@@ -68,24 +69,29 @@ namespace XenCenterLib.Fido2
         /// </summary>
         /// <returns>False if the user cancelled</returns>
         /// <exception cref="Fido2Exception"/>
-        public static bool Enroll(IFido2Authenticator authenticator, MainKeyVault vault, byte[] mainKey, IntPtr ownerWindow)
+        public static bool Enroll(IFido2Authenticator authenticator, MainKeyVault vault, byte[] mainKey,
+            IntPtr ownerWindow, CancellationToken cancellationToken = default)
         {
             if (!authenticator.IsAvailable)
                 throw new Fido2Exception(Fido2Error.NotSupported);
 
-            byte[] prfInput = vault.GetSecretSlots(SLOT_TYPE).Select(s => s.Challenge).FirstOrDefault()
-                              ?? MainKeyVault.NewChallenge();
+            var existing = vault.GetSecretSlots(SLOT_TYPE);
+            byte[] prfInput = existing.Select(s => s.Challenge).FirstOrDefault() ?? MainKeyVault.NewChallenge();
 
-            byte[] credentialId = authenticator.MakeCredential(RP_ID, EncryptionUtils.GetRandomBytes(USER_ID_LENGTH), USER_NAME, ownerWindow);
+            byte[] credentialId = authenticator.MakeCredential(RP_ID, EncryptionUtils.GetRandomBytes(USER_ID_LENGTH), USER_NAME,
+                existing.Select(s => s.CredentialId).ToList(), ownerWindow, cancellationToken);
             if (credentialId == null)
                 return false;
 
-            Fido2PrfResult result = authenticator.GetPrfOutput(RP_ID, new[] { credentialId }, prfInput, ownerWindow);
+            Fido2PrfResult result = authenticator.GetPrfOutput(RP_ID, new[] { credentialId }, prfInput, ownerWindow, cancellationToken);
             if (result == null)
                 return false;
 
             try
             {
+                if (!result.CredentialId.SequenceEqual(credentialId))
+                    throw new Fido2Exception(Fido2Error.Failed, "The security key answered with a different credential.");
+
                 vault.AddSecretSlot(SLOT_TYPE, credentialId, prfInput, result.Output, mainKey);
                 return true;
             }
@@ -100,7 +106,8 @@ namespace XenCenterLib.Fido2
         /// </summary>
         /// <returns>The main key, or null if the user cancelled</returns>
         /// <exception cref="Fido2Exception"/>
-        public static byte[] Unlock(IFido2Authenticator authenticator, MainKeyVault vault, IntPtr ownerWindow)
+        public static byte[] Unlock(IFido2Authenticator authenticator, MainKeyVault vault,
+            IntPtr ownerWindow, CancellationToken cancellationToken = default)
         {
             if (!authenticator.IsAvailable)
                 throw new Fido2Exception(Fido2Error.NotSupported);
@@ -113,7 +120,7 @@ namespace XenCenterLib.Fido2
                 var groupSlots = group.ToList();
 
                 Fido2PrfResult result = authenticator.GetPrfOutput(RP_ID,
-                    groupSlots.Select(s => s.CredentialId).ToList(), groupSlots[0].Challenge, ownerWindow);
+                    groupSlots.Select(s => s.CredentialId).ToList(), groupSlots[0].Challenge, ownerWindow, cancellationToken);
                 if (result == null)
                     return null;
 

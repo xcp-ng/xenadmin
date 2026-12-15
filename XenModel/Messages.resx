@@ -15280,7 +15280,7 @@ Do you want to synchronize immediately?</value>
     <value>The security device is locked after too many attempts. Try again later.</value>
   </data>
   <data name="WINDOWS_HELLO_KEY_TYPE_UNSUPPORTED" xml:space="preserve">
-    <value>The Windows Hello key on this device is not an RSA key, which is required to derive a stable unlock key.</value>
+    <value>Windows Hello on this device does not sign in the fixed RSA format (PKCS#1 v1.5) needed to derive a stable unlock key, so it cannot be used for unlocking.</value>
   </data>
   <data name="WINDOWS_HELLO_NO_MATCH" xml:space="preserve">
     <value>Windows Hello verified you, but its key did not match any saved unlock slot.</value>
@@ -15324,5 +15324,30 @@ Do you want to synchronize immediately?</value>
   </data>
   <data name="FIDO2_ERROR" xml:space="preserve">
     <value>The security key operation failed: {0}</value>
+  </data>
+  <data name="FIDO2_NO_USER_VERIFICATION" xml:space="preserve">
+    <value>The security key did not check its PIN, which is required to unlock with it.</value>
+  </data>
+  <data name="FIDO2_ALREADY_ENROLLED" xml:space="preserve">
+    <value>This security key is already set up for unlocking.</value>
+  </data>
+  <data name="FIDO2_NOT_SECURITY_KEY" xml:space="preserve">
+    <value>Only a hardware security key connected by USB, NFC or Bluetooth can be used, not a phone or this computer's own authenticator.</value>
+  </data>
+  <data name="FIDO2_TIMED_OUT" xml:space="preserve">
+    <value>The security key was not used in time. Try again.</value>
+  </data>
+  <data name="QUICK_UNLOCK_REMOVE_OTHERS" xml:space="preserve">
+    <value>Removing this unlock method changes the key that protects your saved servers, so the other quick unlock methods ({0}) will be removed as well and must be set up again.
+
+Do you want to continue?</value>
+  </data>
+  <data name="QUICK_UNLOCK_BUSY" xml:space="preserve">
+    <value>Finish or cancel setting up Windows Hello or the security key first.</value>
+  </data>
+  <data name="MAIN_PASSWORD_LOCKED_DISCARD" xml:space="preserve">
+    <value>Your saved servers are locked because the main password was not entered when {0} started. Changing this setting permanently discards the saved servers and their credentials. To keep them, restart {0} and enter the main password.
+
+Do you want to continue?</value>
   </data>
 </root>

@@ -31,6 +31,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
@@ -45,17 +46,23 @@ namespace XenAdmin.Dialogs.RestoreSession
         private readonly bool _startOnShown;
         private readonly List<Button> _quickUnlockButtons = new List<Button>();
 
-        /// <param name="isRetry">Whether a previous unlock attempt failed</param>
+        /// <summary>
+        /// Cancelled when the dialog closes, so a quick unlock prompt does not outlive it.
+        /// </summary>
+        private readonly CancellationTokenSource _closing = new CancellationTokenSource();
+
+        /// <param name="wrongPassword">Whether the previous attempt was a wrong password</param>
         /// <param name="quickUnlockMethods">Ways to unlock other than the password, each shown
-        /// as a button. The first is started automatically when the dialog first opens,
-        /// unless this is a retry.</param>
-        public LoadSessionDialog(bool isRetry = false, IList<QuickUnlockMethod> quickUnlockMethods = null)
+        /// as a button while it is available.</param>
+        /// <param name="autoStart">Whether to start the first available quick unlock method
+        /// when the dialog opens</param>
+        public LoadSessionDialog(bool wrongPassword = false, IList<QuickUnlockMethod> quickUnlockMethods = null, bool autoStart = false)
         {
             InitializeComponent();
-            passwordFailure1.Visible = isRetry;
+            passwordFailure1.Visible = wrongPassword;
 
             _quickUnlockMethods = quickUnlockMethods ?? new QuickUnlockMethod[0];
-            _startOnShown = !isRetry;
+            _startOnShown = autoStart;
 
             if (_quickUnlockMethods.Count > 0)
                 AddQuickUnlockButtons();
@@ -91,7 +98,8 @@ namespace XenAdmin.Dialogs.RestoreSession
                     AutoSize = true,
                     Margin = okButton.Margin,
                     Text = method.ButtonText,
-                    UseVisualStyleBackColor = true
+                    UseVisualStyleBackColor = true,
+                    Visible = method.IsAvailableAsync == null
                 };
                 button.Click += async (sender, e) => await QuickUnlockAsync(method, button);
 
@@ -107,21 +115,64 @@ namespace XenAdmin.Dialogs.RestoreSession
         {
             base.OnShown(e);
 
-            if (_quickUnlockMethods.Count > 0 && _startOnShown)
-                BeginInvoke(new Action(async () => await QuickUnlockAsync(_quickUnlockMethods[0], _quickUnlockButtons[0])));
+            if (_quickUnlockMethods.Count > 0)
+                BeginInvoke(new Action(async () => await ShowAvailableMethodsAsync()));
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            _closing.Cancel();
+            base.OnFormClosed(e);
+        }
+
+        /// <summary>
+        /// Shows the buttons of the methods that can be used now, e.g. hiding Windows Hello
+        /// in a remote desktop session, then starts the first one if asked to.
+        /// </summary>
+        private async Task ShowAvailableMethodsAsync()
+        {
+            try
+            {
+                int first = -1;
+                for (int i = 0; i < _quickUnlockMethods.Count; i++)
+                {
+                    var method = _quickUnlockMethods[i];
+                    bool available = method.IsAvailableAsync == null || await method.IsAvailableAsync();
+                    if (IsDisposed)
+                        return;
+
+                    _quickUnlockButtons[i].Visible = available;
+                    if (available && first < 0)
+                        first = i;
+                }
+
+                if (_startOnShown && first >= 0)
+                    await QuickUnlockAsync(_quickUnlockMethods[first], _quickUnlockButtons[first]);
+            }
+            catch (Exception ex)
+            {
+                log.Warn("Could not start quick unlock", ex);
+            }
         }
 
         private async Task QuickUnlockAsync(QuickUnlockMethod method, Button button)
         {
+            if (IsDisposed)
+                return;
+
             foreach (var b in _quickUnlockButtons)
                 b.Enabled = false;
             button.Text = method.WaitingText;
 
             try
             {
-                byte[] mainKey = await method.Unlock(this);
+                byte[] mainKey = await method.Unlock(this, _closing.Token);
                 if (IsDisposed)
+                {
+                    if (mainKey != null)
+                        Array.Clear(mainKey, 0, mainKey.Length);
                     return;
+                }
 
                 if (mainKey != null)
                 {
@@ -136,9 +187,19 @@ namespace XenAdmin.Dialogs.RestoreSession
                 if (IsDisposed)
                     return;
 
-                using (var dlg = new WarningDialog(string.Format(method.FailedFormat, ex.Message)))
-                    dlg.ShowDialog(this);
+                try
+                {
+                    using (var dlg = new WarningDialog(string.Format(method.FailedFormat, ex.Message)))
+                        dlg.ShowDialog(this);
+                }
+                catch (Exception dialogError)
+                {
+                    log.Warn("Could not show the quick unlock failure", dialogError);
+                }
             }
+
+            if (IsDisposed)
+                return;
 
             button.Text = method.ButtonText;
             foreach (var b in _quickUnlockButtons)
@@ -168,20 +229,26 @@ namespace XenAdmin.Dialogs.RestoreSession
     /// </summary>
     public sealed class QuickUnlockMethod
     {
-        /// <param name="unlock">Recovers the main key, or returns null if the user cancelled;
-        /// throws with a user-facing message on failure. Receives the dialog as owner window.</param>
+        /// <param name="unlock">Recovers the main key, or returns null if the user cancelled or
+        /// the token was cancelled; throws with a user-facing message on failure. Receives the
+        /// dialog as owner window and a token cancelled when the dialog closes.</param>
         /// <param name="failedFormat">Message shown on failure; {0} is the exception message</param>
-        public QuickUnlockMethod(string buttonText, string waitingText, string failedFormat, Func<IWin32Window, Task<byte[]>> unlock)
+        /// <param name="isAvailableAsync">Whether the method can be used now, without prompting;
+        /// null if it always can</param>
+        public QuickUnlockMethod(string buttonText, string waitingText, string failedFormat,
+            Func<IWin32Window, CancellationToken, Task<byte[]>> unlock, Func<Task<bool>> isAvailableAsync = null)
         {
             ButtonText = buttonText;
             WaitingText = waitingText;
             FailedFormat = failedFormat;
             Unlock = unlock;
+            IsAvailableAsync = isAvailableAsync;
         }
 
         public string ButtonText { get; }
         public string WaitingText { get; }
         public string FailedFormat { get; }
-        public Func<IWin32Window, Task<byte[]>> Unlock { get; }
+        public Func<IWin32Window, CancellationToken, Task<byte[]>> Unlock { get; }
+        public Func<Task<bool>> IsAvailableAsync { get; }
     }
 }

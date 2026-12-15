@@ -33,6 +33,7 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 
 namespace XenCenterLib.Fido2
 {
@@ -43,8 +44,10 @@ namespace XenCenterLib.Fido2
     /// <remarks>
     /// Every operation requires user verification (the key's PIN) as well as user presence.
     /// The hmac-secret output differs with and without user verification, so it must be the
-    /// same for enrolment and unlock. Calls block until the user finishes or cancels; call
-    /// them off the UI thread.
+    /// same for enrolment and unlock: implementations check the user-verified flag in the
+    /// authenticator data and throw <see cref="Fido2Error.NoUserVerification"/> without it.
+    /// Only roaming security keys are accepted, not phones or platform authenticators.
+    /// Calls block until the user finishes or cancels; call them off the UI thread.
     /// </remarks>
     public interface IFido2Authenticator
     {
@@ -54,12 +57,17 @@ namespace XenCenterLib.Fido2
         bool IsAvailable { get; }
 
         /// <summary>
-        /// Creates a non-resident ES256 credential with the hmac-secret extension enabled.
+        /// Creates a non-resident ES256 credential with the hmac-secret extension enabled
+        /// and credProtect requiring user verification.
         /// </summary>
+        /// <param name="excludeCredentialIds">Credentials already enrolled; a key holding one
+        /// of them is refused with <see cref="Fido2Error.AlreadyEnrolled"/></param>
         /// <param name="ownerWindow">Window handle to parent any platform UI to, or IntPtr.Zero</param>
+        /// <param name="cancellationToken">Closes the platform UI and returns null</param>
         /// <returns>The credential ID, or null if the user cancelled</returns>
         /// <exception cref="Fido2Exception"/>
-        byte[] MakeCredential(string rpId, byte[] userId, string userName, IntPtr ownerWindow);
+        byte[] MakeCredential(string rpId, byte[] userId, string userName, IList<byte[]> excludeCredentialIds,
+            IntPtr ownerWindow, CancellationToken cancellationToken);
 
         /// <summary>
         /// Gets an assertion from whichever of <paramref name="credentialIds"/> the user's key
@@ -67,9 +75,11 @@ namespace XenCenterLib.Fido2
         /// </summary>
         /// <param name="prfInput">The PRF input; the hmac-secret salt is
         /// <see cref="Fido2Prf.ToHmacSecretSalt"/> of it</param>
+        /// <param name="cancellationToken">Closes the platform UI and returns null</param>
         /// <returns>The credential used and the 32-byte PRF output, or null if the user cancelled</returns>
         /// <exception cref="Fido2Exception"/>
-        Fido2PrfResult GetPrfOutput(string rpId, IList<byte[]> credentialIds, byte[] prfInput, IntPtr ownerWindow);
+        Fido2PrfResult GetPrfOutput(string rpId, IList<byte[]> credentialIds, byte[] prfInput,
+            IntPtr ownerWindow, CancellationToken cancellationToken);
     }
 
     public sealed class Fido2PrfResult
@@ -92,6 +102,14 @@ namespace XenCenterLib.Fido2
         NoHmacSecret,
         /// <summary>The key answered, but its output opens no slot in the vault.</summary>
         NoMatchingSlot,
+        /// <summary>The key did not verify the user (PIN), so its output cannot be used.</summary>
+        NoUserVerification,
+        /// <summary>The key already holds a credential enrolled in the vault.</summary>
+        AlreadyEnrolled,
+        /// <summary>The authenticator is a phone or built into the computer, not a security key.</summary>
+        NotSecurityKey,
+        /// <summary>The user did not respond before the platform's timeout.</summary>
+        TimedOut,
         /// <summary>The platform or key reported an error; see the message.</summary>
         Failed
     }

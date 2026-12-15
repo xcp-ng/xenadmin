@@ -67,9 +67,15 @@ namespace XenCenterLib
 
         /// <summary>
         /// Upper bound accepted when reading a slot, so a tampered settings file cannot
-        /// make unlocking hang.
+        /// make unlocking hang. Leaves room to raise <see cref="PASSWORD_ITERATIONS"/>.
         /// </summary>
-        private const int MAX_PASSWORD_ITERATIONS = 10000000;
+        private const int MAX_PASSWORD_ITERATIONS = 2000000;
+
+        /// <summary>
+        /// Credential IDs are at most 1023 bytes in WebAuthn; a longer or empty one can only
+        /// come from a damaged or tampered settings file.
+        /// </summary>
+        private const int MAX_CREDENTIAL_ID_LENGTH = 1023;
 
         private const int PASSWORD_SALT_LENGTH = 16;
         private const string PASSWORD_SLOT_TYPE = "password";
@@ -115,6 +121,11 @@ namespace XenCenterLib
         public bool HasPasswordSlot => _slots.Any(IsPasswordSlot);
 
         /// <summary>
+        /// The number of slots other than the password slot, including ones this build cannot read.
+        /// </summary>
+        public int SecretSlotCount => _slots.Count(s => !IsPasswordSlot(s));
+
+        /// <summary>
         /// Replaces any password slot with one for <paramref name="password"/> wrapping
         /// <paramref name="mainKey"/>. Other slots are left unchanged, so they keep working
         /// as long as they wrap the same main key.
@@ -151,6 +162,11 @@ namespace XenCenterLib
         /// <summary>
         /// Tries to recover the main key with a password.
         /// </summary>
+        /// <remarks>
+        /// <see cref="SetPassword"/> keeps a single password slot, so only the first readable
+        /// one is tried: each attempt costs a full key derivation, and a tampered settings file
+        /// with many password slots must not be able to stall unlocking.
+        /// </remarks>
         /// <returns>False if the password is wrong or no usable password slot exists</returns>
         public bool TryUnlockWithPassword(string password, out byte[] mainKey)
         {
@@ -159,28 +175,31 @@ namespace XenCenterLib
             if (string.IsNullOrEmpty(password))
                 return false;
 
-            foreach (string slot in _slots.Where(IsPasswordSlot))
-            {
-                if (!TryParsePasswordSlot(slot, out int iterations, out byte[] salt, out byte[] wrapped))
-                    continue;
+            int iterations = 0;
+            byte[] salt = null, wrapped = null;
+            if (!_slots.Where(IsPasswordSlot).Any(s => TryParsePasswordSlot(s, out iterations, out salt, out wrapped)))
+                return false;
 
-                byte[] wrappingKey = EncryptionUtils.DeriveKeyFromPassword(password, salt, iterations, MAIN_KEY_LENGTH);
-                try
+            byte[] wrappingKey = EncryptionUtils.DeriveKeyFromPassword(password, salt, iterations, MAIN_KEY_LENGTH);
+            try
+            {
+                if (EncryptionUtils.TryDecryptAuthenticated(wrapped, wrappingKey, out byte[] key))
                 {
-                    if (EncryptionUtils.TryDecryptAuthenticated(wrapped, wrappingKey, out byte[] key) &&
-                        key.Length == MAIN_KEY_LENGTH)
+                    if (key.Length == MAIN_KEY_LENGTH)
                     {
                         mainKey = key;
                         return true;
                     }
-                }
-                finally
-                {
-                    Array.Clear(wrappingKey, 0, wrappingKey.Length);
-                }
-            }
 
-            return false;
+                    Array.Clear(key, 0, key.Length);
+                }
+
+                return false;
+            }
+            finally
+            {
+                Array.Clear(wrappingKey, 0, wrappingKey.Length);
+            }
         }
 
         /// <summary>
@@ -212,7 +231,8 @@ namespace XenCenterLib
                         Convert.FromBase64String(fields[3]),
                         Convert.FromBase64String(fields[4]));
 
-                    if (parsed.Challenge.Length >= CHALLENGE_LENGTH)
+                    if (parsed.Challenge.Length >= CHALLENGE_LENGTH &&
+                        parsed.CredentialId.Length > 0 && parsed.CredentialId.Length <= MAX_CREDENTIAL_ID_LENGTH)
                         result.Add(parsed);
                 }
                 catch (FormatException)
@@ -232,8 +252,8 @@ namespace XenCenterLib
         public void AddSecretSlot(string type, byte[] credentialId, byte[] challenge, byte[] secret, byte[] mainKey)
         {
             CheckSecretSlotType(type);
-            if (credentialId == null || credentialId.Length == 0)
-                throw new ArgumentException("Credential ID must not be empty.", nameof(credentialId));
+            if (credentialId == null || credentialId.Length == 0 || credentialId.Length > MAX_CREDENTIAL_ID_LENGTH)
+                throw new ArgumentException($"Credential ID must be 1 to {MAX_CREDENTIAL_ID_LENGTH} bytes.", nameof(credentialId));
             if (challenge == null || challenge.Length < CHALLENGE_LENGTH)
                 throw new ArgumentException($"Challenge must be at least {CHALLENGE_LENGTH} bytes.", nameof(challenge));
             if (secret == null || secret.Length < MIN_SECRET_LENGTH)
@@ -296,6 +316,19 @@ namespace XenCenterLib
         {
             CheckSecretSlotType(type);
             _slots.RemoveAll(s => s.StartsWith(type + FIELD_SEPARATOR, StringComparison.Ordinal));
+        }
+
+        /// <summary>
+        /// Removes the readable secret slots of the given type for one credential.
+        /// </summary>
+        public void RemoveSecretSlot(string type, byte[] credentialId)
+        {
+            CheckSecretSlotType(type);
+            if (credentialId == null)
+                throw new ArgumentNullException(nameof(credentialId));
+
+            string prefix = string.Join(FIELD_SEPARATOR.ToString(), type, HKDF_SHA256, Convert.ToBase64String(credentialId)) + FIELD_SEPARATOR;
+            _slots.RemoveAll(s => s.StartsWith(prefix, StringComparison.Ordinal));
         }
 
         private static byte[] DeriveSecretWrappingKey(string type, byte[] challenge, byte[] secret)

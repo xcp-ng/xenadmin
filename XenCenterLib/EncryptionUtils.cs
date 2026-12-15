@@ -213,7 +213,7 @@ namespace XenCenterLib
             if (iterations < 1)
                 throw new ArgumentOutOfRangeException(nameof(iterations));
 
-            byte[] passwordBytes = Encoding.UTF8.GetBytes(password.Normalize(NormalizationForm.FormC));
+            byte[] passwordBytes = Encoding.UTF8.GetBytes(NormalizePassword(password));
             try
             {
                 using (var kdf = new Rfc2898DeriveBytes(passwordBytes, salt, iterations, HashAlgorithmName.SHA256))
@@ -222,6 +222,23 @@ namespace XenCenterLib
             finally
             {
                 Array.Clear(passwordBytes, 0, passwordBytes.Length);
+            }
+        }
+
+        /// <summary>
+        /// NFC form of the password. A string that cannot be normalized (e.g. one containing an
+        /// unpaired surrogate) is used as it is: that outcome is the same every time for the same
+        /// string, so the derived key is still stable.
+        /// </summary>
+        private static string NormalizePassword(string password)
+        {
+            try
+            {
+                return password.Normalize(NormalizationForm.FormC);
+            }
+            catch (ArgumentException)
+            {
+                return password;
             }
         }
 

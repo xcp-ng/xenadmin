@@ -46,6 +46,11 @@ namespace XenAdmin.Dialogs.RestoreSession
             passwordError.Visible = false;
         }
 
+        /// <summary>
+        /// The verified main password, once the dialog has returned OK.
+        /// </summary>
+        public string Password => mainTextBox.Text;
+
         private void okButton_Click(object sender, EventArgs e)
         {
             bool correct;

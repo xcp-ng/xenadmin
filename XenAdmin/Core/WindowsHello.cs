@@ -29,9 +29,12 @@
  */
 
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using Windows.Security.Credentials;
 using Windows.Security.Cryptography;
@@ -44,12 +47,16 @@ namespace XenAdmin.Core
     /// Unlocks the <see cref="MainKeyVault"/> with Windows Hello.
     /// </summary>
     /// <remarks>
-    /// Each slot has its own Windows Hello key credential. Unlocking asks Windows Hello to
-    /// sign the slot's random challenge, and the signature is the slot's secret. This
-    /// relies on the signature being the same every time, which holds for the RSA PKCS#1
-    /// v1.5 keys Windows Hello creates; enrolment refuses any other key type.
+    /// Each slot has its own Windows Hello key credential, named after this application.
+    /// Unlocking asks Windows Hello to sign the slot's random challenge, and the signature is
+    /// the slot's secret. This relies on the signature being the same every time, which holds
+    /// only for RSA PKCS#1 v1.5 signatures; enrolment verifies the signature it gets against
+    /// the credential's public key with that scheme and refuses the credential otherwise.
     /// The secret only exists after the user passes Windows Hello verification, and the
     /// private key never leaves the device's key storage (normally the TPM).
+    /// Hello credentials belong to one Windows user on one machine, so a settings folder used
+    /// on several machines can hold one Hello slot per machine; only the slots whose
+    /// credentials exist here are used or shown as enabled.
     /// </remarks>
     internal static class WindowsHello
     {
@@ -60,10 +67,10 @@ namespace XenAdmin.Core
         private const string CREDENTIAL_NAME_PREFIX = "XCP-ng Center main key ";
 
         /// <summary>
-        /// DER encoding of the rsaEncryption OID (1.2.840.113549.1.1.1) as it appears in a
-        /// SubjectPublicKeyInfo.
+        /// Names this application creates. Credential names come from the settings file, which
+        /// may have been tampered with, so nothing else is ever opened or deleted.
         /// </summary>
-        private static readonly byte[] RsaEncryptionOid = { 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01 };
+        private static readonly Regex OwnCredentialName = new Regex("^" + Regex.Escape(CREDENTIAL_NAME_PREFIX) + "[0-9A-F]{16}$");
 
         /// <summary>
         /// Window class of the Windows Hello prompt. The prompt is shown by a separate process
@@ -85,12 +92,53 @@ namespace XenAdmin.Core
         }
 
         /// <summary>
+        /// The vault's Hello slots whose credentials exist for this user on this machine.
+        /// Does not prompt the user.
+        /// </summary>
+        public static async Task<IList<SecretSlot>> GetLocalSlotsAsync(MainKeyVault vault)
+        {
+            var local = new List<SecretSlot>();
+            if (vault == null)
+                return local;
+
+            foreach (SecretSlot slot in vault.GetSecretSlots(SLOT_TYPE))
+            {
+                string name = CredentialName(slot);
+                if (name == null)
+                    continue;
+
+                try
+                {
+                    KeyCredentialRetrievalResult opened = await KeyCredentialManager.OpenAsync(name);
+                    if (opened.Status == KeyCredentialStatus.Success)
+                        local.Add(slot);
+                }
+                catch (Exception e)
+                {
+                    log.Warn($"Could not open Windows Hello credential '{name}'", e);
+                }
+            }
+
+            return local;
+        }
+
+        /// <summary>
+        /// Whether Windows Hello is usable now and the vault has a slot for it on this machine.
+        /// Does not prompt the user.
+        /// </summary>
+        public static async Task<bool> CanUnlockAsync(MainKeyVault vault)
+        {
+            return vault != null && vault.GetSecretSlots(SLOT_TYPE).Count > 0 &&
+                   await IsSupportedAsync() && (await GetLocalSlotsAsync(vault)).Count > 0;
+        }
+
+        /// <summary>
         /// Creates a Windows Hello credential and adds a slot for it to <paramref name="vault"/>.
         /// Prompts the user.
         /// </summary>
-        /// <returns>False if the user cancelled</returns>
+        /// <returns>The new credential's name, or null if the user cancelled</returns>
         /// <exception cref="WindowsHelloException">Windows Hello failed or is unsuitable</exception>
-        public static async Task<bool> EnrollAsync(MainKeyVault vault, byte[] mainKey)
+        public static async Task<string> EnrollAsync(MainKeyVault vault, byte[] mainKey)
         {
             string name = CREDENTIAL_NAME_PREFIX + BitConverter.ToString(EncryptionUtils.GetRandomBytes(8)).Replace("-", "");
 
@@ -98,25 +146,32 @@ namespace XenAdmin.Core
                 KeyCredentialManager.RequestCreateAsync(name, KeyCredentialCreationOption.FailIfExists).AsTask());
 
             if (created.Status == KeyCredentialStatus.UserCanceled || created.Status == KeyCredentialStatus.UserPrefersPassword)
-                return false;
+                return null;
             if (created.Status != KeyCredentialStatus.Success)
                 throw new WindowsHelloException(created.Status);
 
             bool enrolled = false;
             try
             {
-                if (!IsRsaKey(created.Credential))
-                    throw new WindowsHelloException(UnlockStrings.Get("WINDOWS_HELLO_KEY_TYPE_UNSUPPORTED"));
-
                 byte[] challenge = MainKeyVault.NewChallenge();
-                byte[] secret = await SignAsync(created.Credential, challenge);
+                byte[] secret = await SignAsync(created.Credential, challenge, CancellationToken.None);
                 if (secret == null)
-                    return false;
+                    return null;
 
-                vault.AddSecretSlot(SLOT_TYPE, Encoding.UTF8.GetBytes(name), challenge, secret, mainKey);
-                Array.Clear(secret, 0, secret.Length);
+                try
+                {
+                    if (!IsDeterministicSignature(created.Credential, challenge, secret))
+                        throw new WindowsHelloException(UnlockStrings.Get("WINDOWS_HELLO_KEY_TYPE_UNSUPPORTED"));
+
+                    vault.AddSecretSlot(SLOT_TYPE, Encoding.UTF8.GetBytes(name), challenge, secret, mainKey);
+                }
+                finally
+                {
+                    Array.Clear(secret, 0, secret.Length);
+                }
+
                 enrolled = true;
-                return true;
+                return name;
             }
             finally
             {
@@ -126,26 +181,30 @@ namespace XenAdmin.Core
         }
 
         /// <summary>
-        /// Recovers the main key through the vault's Windows Hello slots. Prompts the user.
+        /// Recovers the main key through the vault's Windows Hello slot for this machine.
+        /// Prompts the user once.
         /// </summary>
-        /// <returns>The main key, or null if the user cancelled</returns>
+        /// <returns>The main key, or null if the user cancelled or <paramref name="cancellationToken"/> was cancelled</returns>
         /// <exception cref="WindowsHelloException">Windows Hello failed or no slot matched</exception>
-        public static async Task<byte[]> UnlockAsync(MainKeyVault vault)
+        public static async Task<byte[]> UnlockAsync(MainKeyVault vault, CancellationToken cancellationToken = default)
         {
-            WindowsHelloException lastError = null;
+            KeyCredentialStatus? lastStatus = null;
 
             foreach (SecretSlot slot in vault.GetSecretSlots(SLOT_TYPE))
             {
-                string name = Encoding.UTF8.GetString(slot.CredentialId);
+                string name = CredentialName(slot);
+                if (name == null)
+                    continue;
 
                 KeyCredentialRetrievalResult opened = await KeyCredentialManager.OpenAsync(name);
                 if (opened.Status != KeyCredentialStatus.Success)
                 {
-                    lastError = new WindowsHelloException(opened.Status);
+                    lastStatus = opened.Status;
                     continue;
                 }
 
-                byte[] secret = await SignAsync(opened.Credential, slot.Challenge);
+                // Only the first credential found here is tried, so the user sees one prompt
+                byte[] secret = await SignAsync(opened.Credential, slot.Challenge, cancellationToken);
                 if (secret == null)
                     return null;
 
@@ -154,38 +213,66 @@ namespace XenAdmin.Core
                 if (unlocked)
                     return mainKey;
 
-                lastError = new WindowsHelloException(UnlockStrings.Get("WINDOWS_HELLO_NO_MATCH"));
+                throw new WindowsHelloException(UnlockStrings.Get("WINDOWS_HELLO_NO_MATCH"));
             }
 
-            throw lastError ?? new WindowsHelloException(KeyCredentialStatus.NotFound);
+            throw new WindowsHelloException(lastStatus ?? KeyCredentialStatus.NotFound);
         }
 
         /// <summary>
-        /// Deletes the Windows Hello credentials of any Hello slots in <paramref name="oldSlots"/>
-        /// that are not in <paramref name="newSlots"/>. Does not prompt the user.
+        /// Deletes the Windows Hello credentials of Hello slots in <paramref name="oldSlots"/>,
+        /// and the credentials named in <paramref name="createdNames"/>, that are not in
+        /// <paramref name="newSlots"/>. Does not prompt the user.
         /// </summary>
-        public static async Task DeleteRemovedCredentialsAsync(string[] oldSlots, string[] newSlots)
+        public static async Task DeleteRemovedCredentialsAsync(string[] oldSlots, string[] newSlots, IEnumerable<string> createdNames = null)
         {
-            var oldVault = MainKeyVault.Deserialize(oldSlots);
-            if (oldVault == null)
-                return;
+            var kept = new HashSet<string>(SlotCredentialNames(MainKeyVault.Deserialize(newSlots)));
 
-            var kept = MainKeyVault.Deserialize(newSlots)?.GetSecretSlots(SLOT_TYPE)
-                           .Select(s => Encoding.UTF8.GetString(s.CredentialId)).ToList()
-                       ?? new System.Collections.Generic.List<string>();
+            var removed = SlotCredentialNames(MainKeyVault.Deserialize(oldSlots))
+                .Concat(createdNames ?? Enumerable.Empty<string>())
+                .Where(name => !kept.Contains(name))
+                .Distinct()
+                .ToList();
 
-            foreach (var slot in oldVault.GetSecretSlots(SLOT_TYPE))
-            {
-                string name = Encoding.UTF8.GetString(slot.CredentialId);
-                if (!kept.Contains(name))
-                    await DeleteCredentialAsync(name);
-            }
+            await DeleteCredentialsAsync(removed);
         }
 
-        private static async Task<byte[]> SignAsync(KeyCredential credential, byte[] challenge)
+        /// <summary>
+        /// Deletes the named Windows Hello credentials, ignoring names this application does
+        /// not create. Does not prompt the user.
+        /// </summary>
+        public static async Task DeleteCredentialsAsync(IEnumerable<string> names)
         {
-            KeyCredentialOperationResult signed = await BringPromptToFront(
-                credential.RequestSignAsync(CryptographicBuffer.CreateFromByteArray(challenge)).AsTask());
+            foreach (string name in names.Where(n => n != null && OwnCredentialName.IsMatch(n)).ToList())
+                await DeleteCredentialAsync(name);
+        }
+
+        private static IEnumerable<string> SlotCredentialNames(MainKeyVault vault)
+        {
+            return vault == null
+                ? Enumerable.Empty<string>()
+                : vault.GetSecretSlots(SLOT_TYPE).Select(CredentialName).Where(n => n != null);
+        }
+
+        /// <returns>The slot's credential name, or null if it is not one this application creates</returns>
+        private static string CredentialName(SecretSlot slot)
+        {
+            string name = Encoding.UTF8.GetString(slot.CredentialId);
+            return OwnCredentialName.IsMatch(name) ? name : null;
+        }
+
+        private static async Task<byte[]> SignAsync(KeyCredential credential, byte[] challenge, CancellationToken cancellationToken)
+        {
+            KeyCredentialOperationResult signed;
+            try
+            {
+                signed = await BringPromptToFront(
+                    credential.RequestSignAsync(CryptographicBuffer.CreateFromByteArray(challenge)).AsTask(cancellationToken));
+            }
+            catch (OperationCanceledException)
+            {
+                return null;
+            }
 
             if (signed.Status == KeyCredentialStatus.UserCanceled || signed.Status == KeyCredentialStatus.UserPrefersPassword)
                 return null;
@@ -196,19 +283,30 @@ namespace XenAdmin.Core
             return signature;
         }
 
-        private static bool IsRsaKey(KeyCredential credential)
+        /// <summary>
+        /// Whether <paramref name="signature"/> is an RSA PKCS#1 v1.5 SHA-256 signature of
+        /// <paramref name="data"/> by the credential's key. That scheme has no random input, so
+        /// signing the same challenge always gives the same secret; a randomized scheme such
+        /// as RSA-PSS, or a non-RSA key, fails this check.
+        /// </summary>
+        private static bool IsDeterministicSignature(KeyCredential credential, byte[] data, byte[] signature)
         {
-            CryptographicBuffer.CopyToByteArray(
-                credential.RetrievePublicKey(CryptographicPublicKeyBlobType.X509SubjectPublicKeyInfo),
-                out byte[] spki);
-
-            for (int i = 0; i + RsaEncryptionOid.Length <= spki.Length; i++)
+            try
             {
-                if (spki.Skip(i).Take(RsaEncryptionOid.Length).SequenceEqual(RsaEncryptionOid))
-                    return true;
-            }
+                var provider = AsymmetricKeyAlgorithmProvider.OpenAlgorithm(AsymmetricAlgorithmNames.RsaSignPkcs1Sha256);
+                CryptographicKey publicKey = provider.ImportPublicKey(
+                    credential.RetrievePublicKey(CryptographicPublicKeyBlobType.X509SubjectPublicKeyInfo),
+                    CryptographicPublicKeyBlobType.X509SubjectPublicKeyInfo);
 
-            return false;
+                return CryptographicEngine.VerifySignature(publicKey,
+                    CryptographicBuffer.CreateFromByteArray(data),
+                    CryptographicBuffer.CreateFromByteArray(signature));
+            }
+            catch (Exception e)
+            {
+                log.Warn("Could not verify the Windows Hello signature as RSA PKCS#1 v1.5", e);
+                return false;
+            }
         }
 
         private static async Task DeleteCredentialAsync(string name)
@@ -223,13 +321,20 @@ namespace XenAdmin.Core
             }
         }
 
+        /// <summary>
+        /// Brings the Windows Hello prompt that <paramref name="operation"/> opens to the front.
+        /// Prompts that were already open, e.g. another application's, are left alone.
+        /// </summary>
         private static async Task<T> BringPromptToFront<T>(Task<T> operation)
         {
+            var existingPrompts = FindPromptWindows();
+            AllowSetForegroundWindow(ASFW_ANY);
+
             DateTime deadline = DateTime.UtcNow.AddSeconds(10);
 
             while (!operation.IsCompleted && DateTime.UtcNow < deadline)
             {
-                IntPtr prompt = FindWindow(PROMPT_WINDOW_CLASS, null);
+                IntPtr prompt = FindPromptWindows().FirstOrDefault(w => !existingPrompts.Contains(w));
                 if (prompt != IntPtr.Zero)
                 {
                     SetForegroundWindow(prompt);
@@ -242,12 +347,31 @@ namespace XenAdmin.Core
             return await operation;
         }
 
+        private static HashSet<IntPtr> FindPromptWindows()
+        {
+            var windows = new HashSet<IntPtr>();
+            IntPtr window = IntPtr.Zero;
+            while ((window = FindWindowEx(IntPtr.Zero, window, PROMPT_WINDOW_CLASS, null)) != IntPtr.Zero)
+            {
+                if (!windows.Add(window))
+                    break;
+            }
+
+            return windows;
+        }
+
+        private const int ASFW_ANY = -1;
+
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-        private static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
+        private static extern IntPtr FindWindowEx(IntPtr hWndParent, IntPtr hWndChildAfter, string lpszClass, string lpszWindow);
 
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool AllowSetForegroundWindow(int dwProcessId);
     }
 
     internal class WindowsHelloException : Exception
