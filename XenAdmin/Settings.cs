@@ -154,7 +154,7 @@ namespace XenAdmin
                 return;
             }
 
-            Program.MainPassword = null;
+            Program.MainKey = null;
 
             if (Properties.Settings.Default.SaveSession || Properties.Settings.Default.RequirePass)
             {
@@ -183,10 +183,10 @@ namespace XenAdmin
                     Properties.Settings.Default.RequirePass = true;
                     Program.SkipSessionSave = true;
 
+                    //if the user has cancelled start a new session; on success
+                    //RestoreSessionWithPassword has already set Program.MainKey
                     if (password == null)
-                        RestoreSessionWithPassword(null, false); //if the user has cancelled start a new session
-                    else
-                        Program.MainPassword = EncryptionUtils.ComputeHash(password);
+                        RestoreSessionWithPassword(null, false);
                 }
                 else
                 {
@@ -202,7 +202,8 @@ namespace XenAdmin
         }
 
         /// <summary>
-        /// Tries to restore the session list using the given password as the key.
+        /// Tries to restore the session list, unlocking it with the given password if one is
+        /// required. On success with a password, sets <see cref="Program.MainKey"/>.
         /// Returns true if successful, false otherwise (usually due to
         /// a decryption failure, in turn due to a wrong password).
         /// </summary>
@@ -239,36 +240,14 @@ namespace XenAdmin
                     return false;
                 }
             }
-            else
+            else if (!TryUnlockServerList(encServerList, password, out decryptedList))
             {
-                int idx = 0;
-                try
-                {
-                    foreach (string encEntry in encServerList)
-                    {
-                        decryptedList[idx] = EncryptionUtils.DecryptString(encEntry, password);
-                        idx++;
-                    }
-                }
-                catch (Exception exp)
-                {
-                    log.Warn("Could not decrypt session information", exp);
-                    // Problem decrypting -> wrong password entered...
-                    return false;
-                }
+                // Problem decrypting -> wrong password entered...
+                return false;
             }
 
-            // Validate the decrypted entries - the session entries may 
-            // have been decrypted to nonsense...
-            foreach (string entry in decryptedList)
-            {
-                string[] entryComps = entry.Split(SEPARATOR);
-                if (entryComps.Length < 3 || entryComps.Length > 7)
-                {
-                    log.Warn("Did not decrypt session list to a valid entry...");
-                    return false;
-                }
-            }
+            if (!AreValidSessionEntries(decryptedList))
+                return false;
 
             foreach (string entry in decryptedList)
             {
@@ -340,6 +319,93 @@ namespace XenAdmin
                     }
 
                     AddConnection(connection);
+                }
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Decrypts the password-protected server list and sets <see cref="Program.MainKey"/>.
+        /// Entries in the authenticated format are decrypted with the main key from
+        /// <see cref="MainKeyVault"/>; entries in the legacy format (AES keyed with an
+        /// unsalted SHA256 of the password) are decrypted with the password itself.
+        /// If anything was read in the legacy format, or there is no vault yet, the list is
+        /// re-encrypted with a vault-protected main key and saved straight away. The decrypted
+        /// entries are re-encrypted rather than calling <see cref="SaveServerList"/>, because
+        /// no connection is connected yet and saving them would mark every server disconnected.
+        /// </summary>
+        private static bool TryUnlockServerList(string[] encServerList, string password, out string[] decryptedList)
+        {
+            decryptedList = new string[encServerList.Length];
+
+            var vault = MainKeyVault.Deserialize(Properties.Settings.Default.MainKeySlots);
+            byte[] mainKey = null;
+            bool vaultUnlocked = vault != null && vault.TryUnlockWithPassword(password, out mainKey);
+            bool anyLegacyEntries = encServerList.Any(e => !EncryptionUtils.IsAuthenticatedString(e));
+
+            // With no legacy entries to check the password against, the vault is the only proof
+            if (vault != null && !vaultUnlocked && !anyLegacyEntries)
+            {
+                log.Warn("Could not unlock the main key vault with the given password");
+                return false;
+            }
+
+            try
+            {
+                for (int i = 0; i < encServerList.Length; i++)
+                {
+                    if (!EncryptionUtils.IsAuthenticatedString(encServerList[i]))
+                        decryptedList[i] = EncryptionUtils.DecryptString(encServerList[i], password);
+                    else if (vaultUnlocked)
+                        decryptedList[i] = EncryptionUtils.DecryptStringAuthenticated(encServerList[i], mainKey);
+                    else
+                    {
+                        log.Warn("Session entry requires the main key, but the vault could not be unlocked");
+                        return false;
+                    }
+                }
+            }
+            catch (Exception exp)
+            {
+                log.Warn("Could not decrypt session information", exp);
+                return false;
+            }
+
+            if (!AreValidSessionEntries(decryptedList))
+                return false;
+
+            if (!vaultUnlocked || anyLegacyEntries)
+            {
+                if (!vaultUnlocked)
+                    vault = MainKeyVault.CreateWithPassword(password, out mainKey);
+
+                Properties.Settings.Default.ServerList = decryptedList
+                    .Select(entry => EncryptionUtils.EncryptStringAuthenticated(entry, mainKey))
+                    .ToArray();
+                Properties.Settings.Default.MainKeySlots = vault.Serialize();
+                TrySaveSettings();
+
+                log.Info("Upgraded the saved session to PBKDF2 key-slot encryption");
+            }
+
+            Program.MainKey = mainKey;
+            return true;
+        }
+
+        /// <summary>
+        /// Checks the decrypted entries have a plausible number of fields. Legacy entries have
+        /// no integrity check, so decrypting them with a wrong password can produce nonsense.
+        /// </summary>
+        private static bool AreValidSessionEntries(string[] decryptedList)
+        {
+            foreach (string entry in decryptedList)
+            {
+                string[] entryComps = entry.Split(SEPARATOR);
+                if (entryComps.Length < 3 || entryComps.Length > 7)
+                {
+                    log.Warn("Did not decrypt session list to a valid entry...");
+                    return false;
                 }
             }
 
@@ -557,7 +623,9 @@ namespace XenAdmin
                 entryStr += SEPARATOR.ToString();
                 entryStr += members;
             }
-            return Properties.Settings.Default.RequirePass && Program.MainPassword != null ? EncryptionUtils.EncryptString(entryStr, Program.MainPassword) : EncryptionUtils.Protect(entryStr);
+            return Properties.Settings.Default.RequirePass && Program.MainKey != null
+                ? EncryptionUtils.EncryptStringAuthenticated(entryStr, Program.MainKey)
+                : EncryptionUtils.Protect(entryStr);
         }
 
         public static string[] GetServerHistory()

@@ -33,6 +33,7 @@ using System.Drawing;
 using System.Windows.Forms;
 using XenAdmin.Core;
 using XenAdmin.Dialogs.RestoreSession;
+using XenCenterLib;
 
 
 namespace XenAdmin.Dialogs.OptionsPages
@@ -43,7 +44,12 @@ namespace XenAdmin.Dialogs.OptionsPages
     /// </summary>
     public partial class SaveAndRestoreOptionsPage : UserControl, IOptionsPage
     {
-        private byte[] _mainPassword;
+        /// <summary>
+        /// The vault and main key as edited on this page; null when no main password is set.
+        /// Committed to the settings and <see cref="Program.MainKey"/> only on Save.
+        /// </summary>
+        private MainKeyVault _vault;
+        private byte[] _mainKey;
 
         /// <summary>
         /// Whether to save the server list on OK
@@ -65,22 +71,25 @@ namespace XenAdmin.Dialogs.OptionsPages
             {
                 Properties.Settings.Default.SaveSession = false;
                 Properties.Settings.Default.RequirePass = false;
+                Properties.Settings.Default.MainKeySlots = Array.Empty<string>();
 
-                Program.MainPassword = null;
+                Program.MainKey = null;
             }
-            else if (!requireMainPasswordCheckBox.Checked)
+            else if (!requireMainPasswordCheckBox.Checked || _vault == null)
             {
                 Properties.Settings.Default.SaveSession = true;
                 Properties.Settings.Default.RequirePass = false;
+                Properties.Settings.Default.MainKeySlots = Array.Empty<string>();
 
-                Program.MainPassword = null;
+                Program.MainKey = null;
             }
             else
             {
                 Properties.Settings.Default.SaveSession = true;
                 Properties.Settings.Default.RequirePass = true;
+                Properties.Settings.Default.MainKeySlots = _vault.Serialize();
 
-                Program.MainPassword = _mainPassword;
+                Program.MainKey = _mainKey;
             }
 
             if (SaveAllAfter)
@@ -91,13 +100,27 @@ namespace XenAdmin.Dialogs.OptionsPages
 
         private void changeMainPasswordButton_Click(object sender, EventArgs e)
         {
-            using (var changePassword = new ChangeMainPasswordDialog(_mainPassword))
+            using (var changePassword = new ChangeMainPasswordDialog(VerifyMainPassword))
             {
                 if (changePassword.ShowDialog(this) == DialogResult.OK)
                 {
-                    _mainPassword = changePassword.NewPassword;
+                    // The main key is kept, so slots for other unlock methods stay valid
+                    Cursor.Current = Cursors.WaitCursor;
+                    try
+                    {
+                        _vault.SetPassword(changePassword.NewPassword, _mainKey);
+                    }
+                    finally
+                    {
+                        Cursor.Current = Cursors.Default;
+                    }
                 }
             }
+        }
+
+        private bool VerifyMainPassword(string password)
+        {
+            return _vault != null && _vault.TryUnlockWithPassword(password, out _);
         }
 
         private void requireMainPasswordCheckBox_Click(object sender, EventArgs e)
@@ -108,11 +131,12 @@ namespace XenAdmin.Dialogs.OptionsPages
 
             if (requireMainPasswordCheckBox.Checked)
             {
-                using (var enterPassword = new EnterMainPasswordDialog(_mainPassword))
+                using (var enterPassword = new EnterMainPasswordDialog(VerifyMainPassword))
                 {
                     if (enterPassword.ShowDialog(this) == DialogResult.OK)
                     {
-                        _mainPassword = null;
+                        _vault = null;
+                        _mainKey = null;
                         requireMainPasswordCheckBox.Checked = false;
                         changeMainPasswordButton.Enabled = false;
                     }
@@ -120,16 +144,24 @@ namespace XenAdmin.Dialogs.OptionsPages
             }
             else
             {
-                System.Diagnostics.Debug.Assert(_mainPassword == null, "Main password is set, but not reflected on GUI");
+                System.Diagnostics.Debug.Assert(_vault == null, "Main password is set, but not reflected on GUI");
 
-                if (_mainPassword == null)
+                if (_vault == null)
                 {
                     // no previous password existed => set a new one
                     using (var setPassword = new SetMainPasswordDialog())
                     {
                         if (setPassword.ShowDialog(this) == DialogResult.OK)
                         {
-                            _mainPassword = setPassword.NewPassword;
+                            Cursor.Current = Cursors.WaitCursor;
+                            try
+                            {
+                                _vault = MainKeyVault.CreateWithPassword(setPassword.NewPassword, out _mainKey);
+                            }
+                            finally
+                            {
+                                Cursor.Current = Cursors.Default;
+                            }
                             requireMainPasswordCheckBox.Checked = true;
                             changeMainPasswordButton.Enabled = true;
                         }
@@ -156,11 +188,12 @@ namespace XenAdmin.Dialogs.OptionsPages
 
             if (saveStateCheckBox.Checked && requireMainPasswordCheckBox.Checked)
             {
-                using (var enterPassword = new EnterMainPasswordDialog(_mainPassword))
+                using (var enterPassword = new EnterMainPasswordDialog(VerifyMainPassword))
                 {
                     if (enterPassword.ShowDialog(this) == DialogResult.OK)
                     {
-                        _mainPassword = null;
+                        _vault = null;
+                        _mainKey = null;
                         saveStateCheckBox.Checked = false;
                         requireMainPasswordCheckBox.Checked = false;
                         mainPasswordGroupBox.Enabled = false;
@@ -191,10 +224,13 @@ namespace XenAdmin.Dialogs.OptionsPages
             saveStateCheckBox.Checked = saveSession && allowCredSave;
             mainPasswordGroupBox.Enabled = saveSession && allowCredSave;
             
-            requireMainPasswordCheckBox.Checked = reqPass && Program.MainPassword != null && allowCredSave;
-            changeMainPasswordButton.Enabled = reqPass && Program.MainPassword != null && allowCredSave;
-            
-            _mainPassword = Program.MainPassword;
+            _mainKey = Program.MainKey;
+            _vault = _mainKey != null ? MainKeyVault.Deserialize(Properties.Settings.Default.MainKeySlots) : null;
+            if (_vault == null)
+                _mainKey = null;
+
+            requireMainPasswordCheckBox.Checked = reqPass && _vault != null && allowCredSave;
+            changeMainPasswordButton.Enabled = reqPass && _vault != null && allowCredSave;
         }
 
         public bool IsValidToSave(out Control control, out string invalidReason)

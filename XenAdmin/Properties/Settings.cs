@@ -82,6 +82,7 @@ namespace XenAdmin.Properties
         private string _puttyLocation = string.Empty;
         private string _openSshLocation = string.Empty;
         private string[] _serverList = Array.Empty<string>();
+        private string[] _mainKeySlots = Array.Empty<string>();
         private string[] _disabledPlugins = Array.Empty<string>();
         private string[] _ignoreFirstRunWizards = Array.Empty<string>();
         private bool _showTimestampsInUpdatesLog = true;
@@ -776,6 +777,21 @@ namespace XenAdmin.Properties
             {
                 if (Equals(value, _serverList)) return;
                 _serverList = value;
+                OnPropertyChanged();
+            }
+        }
+
+        /// <summary>
+        /// Serialized <see cref="XenCenterLib.MainKeyVault"/> slots protecting the key that
+        /// encrypts <see cref="ServerList"/> when <see cref="RequirePass"/> is set.
+        /// </summary>
+        public string[] MainKeySlots
+        {
+            get => _mainKeySlots;
+            set
+            {
+                if (Equals(value, _mainKeySlots)) return;
+                _mainKeySlots = value;
                 OnPropertyChanged();
             }
         }

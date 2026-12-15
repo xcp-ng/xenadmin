@@ -30,7 +30,6 @@
 
 using System;
 using System.Windows.Forms;
-using XenCenterLib;
 
 
 namespace XenAdmin.Dialogs.RestoreSession
@@ -43,7 +42,7 @@ namespace XenAdmin.Dialogs.RestoreSession
             newPasswordError.Visible = false;
         }
 
-        public byte[] NewPassword { get; private set; }
+        public string NewPassword { get; private set; }
 
         private void mainTextBox_TextChanged(object sender, EventArgs e)
         {
@@ -59,7 +58,7 @@ namespace XenAdmin.Dialogs.RestoreSession
         {
             if (!string.IsNullOrEmpty(mainTextBox.Text) && mainTextBox.Text == reEnterMainTextBox.Text)
             {
-                NewPassword = EncryptionUtils.ComputeHash(mainTextBox.Text);
+                NewPassword = mainTextBox.Text;
                 DialogResult = DialogResult.OK;
                 return;
             }
