@@ -72,6 +72,21 @@ namespace XenAdmin.Dialogs.OptionsPages
             saveStateLabel.Text = string.Format(saveStateLabel.Text, BrandManager.BrandConsole);
             AddHelloCheckBox();
             AddSecurityKeyControls();
+
+            // The designer gives the group box a fixed height that only fits its two designed
+            // rows, so it is resized to its content whenever the content is laid out: when the
+            // rows added above are shown or hidden, or the label rewraps at a new width.
+            tableLayoutPanel2.Layout += (sender, e) => FitMainPasswordGroupBox();
+        }
+
+        private void FitMainPasswordGroupBox()
+        {
+            int contentHeight = tableLayoutPanel2.GetPreferredSize(new Size(tableLayoutPanel2.Width, 0)).Height;
+            int chromeHeight = mainPasswordGroupBox.Height - mainPasswordGroupBox.DisplayRectangle.Height;
+            int height = contentHeight + chromeHeight;
+
+            if (mainPasswordGroupBox.Height != height)
+                mainPasswordGroupBox.Height = height;
         }
 
         /// <summary>
