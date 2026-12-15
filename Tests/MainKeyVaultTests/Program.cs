@@ -66,6 +66,12 @@ namespace MainKeyVaultTests
             Run("Vault: tampered or malformed slots are rejected", VaultRejectsBadSlots);
             Run("Vault: empty input deserializes to null", VaultEmpty);
             Run("Migration: legacy entries re-encrypt under a vault key", MigrationSimulation);
+            Run("HKDF-SHA256 matches RFC 5869 test cases 1 and 3", HkdfKnownAnswers);
+            Run("Secret slot: unlocks with the same secret only", SecretSlotUnlock);
+            Run("Secret slot: RSA PKCS#1 v1.5 signature works as the secret", SecretSlotRsaSignature);
+            Run("Secret slot: survives password change and serialization", SecretSlotWithPasswordChange);
+            Run("Secret slot: remove, multiple slots, malformed slots", SecretSlotManagement);
+            Run("Secret slot: invalid arguments are rejected", SecretSlotValidation);
             Run("Timing: one PBKDF2 derivation at 600,000 iterations", Timing);
 
             Console.WriteLine();
@@ -296,6 +302,132 @@ namespace MainKeyVaultTests
             Assert(entries.SequenceEqual(restored), "entries changed by migration");
         }
 
+        private static void HkdfKnownAnswers()
+        {
+            byte[] ikm = Enumerable.Repeat((byte)0x0b, 22).ToArray();
+
+            byte[] okm1 = EncryptionUtils.HkdfSha256(ikm, FromHex("000102030405060708090a0b0c"), FromHex("f0f1f2f3f4f5f6f7f8f9"), 42);
+            AssertEqual("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865", ToHex(okm1), "test case 1");
+
+            byte[] okm3 = EncryptionUtils.HkdfSha256(ikm, new byte[0], new byte[0], 42);
+            AssertEqual("8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8", ToHex(okm3), "test case 3");
+        }
+
+        private static void SecretSlotUnlock()
+        {
+            var vault = MainKeyVault.CreateWithPassword("pw", out byte[] mainKey);
+            byte[] challenge = MainKeyVault.NewChallenge();
+            byte[] secret = EncryptionUtils.GetRandomBytes(256);
+            byte[] credentialId = Encoding.UTF8.GetBytes("XCP-ng Center main key 0123456789ABCDEF");
+
+            vault.AddSecretSlot("hello", credentialId, challenge, secret, mainKey);
+
+            var slots = vault.GetSecretSlots("hello");
+            AssertEqual(1, slots.Count, "slot count");
+            AssertEqual(ToHex(challenge), ToHex(slots[0].Challenge), "challenge");
+            AssertEqual(ToHex(credentialId), ToHex(slots[0].CredentialId), "credential id");
+
+            Assert(vault.TryUnlockWithSecret(slots[0], secret, out byte[] key), "correct secret rejected");
+            AssertEqual(ToHex(mainKey), ToHex(key), "main key");
+
+            byte[] wrong = (byte[])secret.Clone();
+            wrong[0] ^= 0x01;
+            Assert(!vault.TryUnlockWithSecret(slots[0], wrong, out byte[] none), "wrong secret accepted");
+            Assert(none == null, "main key returned on failure");
+            Assert(!vault.TryUnlockWithSecret(slots[0], null, out _), "null secret accepted");
+            Assert(vault.TryUnlockWithPassword("pw", out _), "password stopped working");
+
+            AssertEqual(0, vault.GetSecretSlots("fido2").Count, "hello slot listed as fido2");
+        }
+
+        /// <summary>
+        /// Windows Hello signs the slot's challenge with an RSA key using PKCS#1 v1.5, and the
+        /// signature is the secret. This checks that principle with a software RSA key.
+        /// </summary>
+        private static void SecretSlotRsaSignature()
+        {
+            using (var rsa = new RSACng(2048))
+            {
+                var vault = MainKeyVault.CreateWithPassword("pw", out byte[] mainKey);
+                byte[] challenge = MainKeyVault.NewChallenge();
+
+                byte[] enrolSignature = rsa.SignData(challenge, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+                vault.AddSecretSlot("hello", Encoding.UTF8.GetBytes("test key"), challenge, enrolSignature, mainKey);
+
+                var reloaded = MainKeyVault.Deserialize(vault.Serialize());
+                var slot = reloaded.GetSecretSlots("hello").Single();
+
+                byte[] unlockSignature = rsa.SignData(slot.Challenge, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+                AssertEqual(ToHex(enrolSignature), ToHex(unlockSignature), "signature is not deterministic");
+
+                Assert(reloaded.TryUnlockWithSecret(slot, unlockSignature, out byte[] key), "signature did not unlock");
+                AssertEqual(ToHex(mainKey), ToHex(key), "main key");
+
+                using (var otherRsa = new RSACng(2048))
+                {
+                    byte[] otherSignature = otherRsa.SignData(slot.Challenge, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+                    Assert(!reloaded.TryUnlockWithSecret(slot, otherSignature, out _), "another key's signature unlocked");
+                }
+            }
+        }
+
+        private static void SecretSlotWithPasswordChange()
+        {
+            var vault = MainKeyVault.CreateWithPassword("old", out byte[] mainKey);
+            byte[] secret = EncryptionUtils.GetRandomBytes(64);
+            vault.AddSecretSlot("hello", new byte[] { 1 }, MainKeyVault.NewChallenge(), secret, mainKey);
+
+            vault.SetPassword("new", mainKey);
+            var reloaded = MainKeyVault.Deserialize(vault.Serialize());
+
+            Assert(reloaded.TryUnlockWithPassword("new", out _), "new password rejected");
+            Assert(reloaded.TryUnlockWithSecret(reloaded.GetSecretSlots("hello").Single(), secret, out byte[] key), "hello slot lost by password change");
+            AssertEqual(ToHex(mainKey), ToHex(key), "main key");
+        }
+
+        private static void SecretSlotManagement()
+        {
+            var vault = MainKeyVault.CreateWithPassword("pw", out byte[] mainKey);
+            byte[] secretA = EncryptionUtils.GetRandomBytes(64);
+            byte[] secretB = EncryptionUtils.GetRandomBytes(64);
+            vault.AddSecretSlot("hello", new byte[] { 1 }, MainKeyVault.NewChallenge(), secretA, mainKey);
+            vault.AddSecretSlot("hello", new byte[] { 2 }, MainKeyVault.NewChallenge(), secretB, mainKey);
+            vault.AddSecretSlot("fido2", new byte[] { 3 }, MainKeyVault.NewChallenge(), secretA, mainKey);
+
+            var hello = vault.GetSecretSlots("hello");
+            AssertEqual(2, hello.Count, "hello slot count");
+            Assert(vault.TryUnlockWithSecret(hello[1], secretB, out _), "second slot rejected its secret");
+            Assert(!vault.TryUnlockWithSecret(hello[1], secretA, out _), "second slot accepted the first slot's secret");
+
+            // A hello slot this build cannot parse is still removed with the rest of its type
+            var withMalformed = MainKeyVault.Deserialize(vault.Serialize().Concat(new[] { "hello$keyname$wrapped" }).ToArray());
+            AssertEqual(2, withMalformed.GetSecretSlots("hello").Count, "malformed slot listed");
+
+            withMalformed.RemoveSecretSlots("hello");
+            string[] remaining = withMalformed.Serialize();
+            Assert(!remaining.Any(s => s.StartsWith("hello$")), "hello slots remain");
+            AssertEqual(1, remaining.Count(s => s.StartsWith("fido2$")), "fido2 slot removed");
+            Assert(withMalformed.TryUnlockWithPassword("pw", out _), "password slot removed");
+        }
+
+        private static void SecretSlotValidation()
+        {
+            var vault = MainKeyVault.CreateWithPassword("pw", out byte[] mainKey);
+            byte[] challenge = MainKeyVault.NewChallenge();
+            byte[] secret = EncryptionUtils.GetRandomBytes(64);
+            byte[] id = { 1 };
+
+            foreach (string badType in new[] { "password", "Hello", "a$b", "", null })
+                AssertThrows<ArgumentException>(() => vault.AddSecretSlot(badType, id, challenge, secret, mainKey), $"type '{badType}'");
+
+            AssertThrows<ArgumentException>(() => vault.RemoveSecretSlots("password"), "removing password via secret API");
+            AssertThrows<ArgumentException>(() => vault.AddSecretSlot("hello", new byte[0], challenge, secret, mainKey), "empty credential id");
+            AssertThrows<ArgumentException>(() => vault.AddSecretSlot("hello", id, new byte[16], secret, mainKey), "short challenge");
+            AssertThrows<ArgumentException>(() => vault.AddSecretSlot("hello", id, challenge, new byte[16], mainKey), "short secret");
+            AssertThrows<ArgumentException>(() => vault.AddSecretSlot("hello", id, challenge, secret, new byte[16]), "short main key");
+            AssertEqual(0, vault.GetSecretSlots("hello").Count, "a rejected slot was added");
+        }
+
         private static void Timing()
         {
             byte[] salt = EncryptionUtils.GetRandomBytes(16);
@@ -337,6 +469,9 @@ namespace MainKeyVaultTests
             bytes[bytes.Length / 2] ^= 0x01;
             return Convert.ToBase64String(bytes);
         }
+
+        private static byte[] FromHex(string hex) =>
+            Enumerable.Range(0, hex.Length / 2).Select(i => Convert.ToByte(hex.Substring(i * 2, 2), 16)).ToArray();
 
         private static string ToHex(byte[] bytes) =>
             bytes == null ? "<null>" : BitConverter.ToString(bytes).Replace("-", "").ToLowerInvariant();

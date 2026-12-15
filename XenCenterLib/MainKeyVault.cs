@@ -45,10 +45,15 @@ namespace XenCenterLib
     /// Each slot is one string of '$'-separated fields whose first field is the slot type.
     /// A password slot is:
     /// <c>password$pbkdf2-sha256$&lt;iterations&gt;$&lt;salt&gt;$&lt;wrapped main key&gt;</c>
-    /// with Base64 salt and wrapped key. Slots of a type or KDF this build does not
-    /// recognise are skipped when unlocking and kept unchanged when serializing, so a
-    /// newer release's slots survive being opened by this one.
-    /// This class has no UI or platform dependencies.
+    /// A secret slot, for an authenticator that returns the same secret for the same
+    /// challenge (a Windows Hello signature, a FIDO2 hmac-secret output), is:
+    /// <c>&lt;type&gt;$hkdf-sha256$&lt;credential id&gt;$&lt;challenge&gt;$&lt;wrapped main key&gt;</c>
+    /// where the wrapping key is HKDF-SHA256 of the secret, salted with the challenge.
+    /// Binary fields are Base64. Slots of a type or KDF this build does not recognise are
+    /// skipped when unlocking and kept unchanged when serializing, so a newer release's
+    /// slots survive being opened by this one.
+    /// This class has no UI or platform dependencies; obtaining a secret from an
+    /// authenticator is up to the caller.
     /// </remarks>
     public sealed class MainKeyVault
     {
@@ -69,6 +74,9 @@ namespace XenCenterLib
         private const int PASSWORD_SALT_LENGTH = 16;
         private const string PASSWORD_SLOT_TYPE = "password";
         private const string PBKDF2_SHA256 = "pbkdf2-sha256";
+        private const string HKDF_SHA256 = "hkdf-sha256";
+        private const int CHALLENGE_LENGTH = 32;
+        private const int MIN_SECRET_LENGTH = 32;
         private const char FIELD_SEPARATOR = '$';
 
         private readonly List<string> _slots;
@@ -175,6 +183,134 @@ namespace XenCenterLib
             return false;
         }
 
+        /// <summary>
+        /// A random challenge for a new secret slot, to pass to the authenticator.
+        /// </summary>
+        public static byte[] NewChallenge()
+        {
+            return EncryptionUtils.GetRandomBytes(CHALLENGE_LENGTH);
+        }
+
+        /// <summary>
+        /// The secret slots of the given type that this build can read.
+        /// </summary>
+        public IList<SecretSlot> GetSecretSlots(string type)
+        {
+            CheckSecretSlotType(type);
+            var result = new List<SecretSlot>();
+
+            foreach (string slot in _slots.Where(s => s.StartsWith(type + FIELD_SEPARATOR, StringComparison.Ordinal)))
+            {
+                string[] fields = slot.Split(FIELD_SEPARATOR);
+                if (fields.Length != 5 || fields[1] != HKDF_SHA256)
+                    continue;
+
+                try
+                {
+                    var parsed = new SecretSlot(type,
+                        Convert.FromBase64String(fields[2]),
+                        Convert.FromBase64String(fields[3]),
+                        Convert.FromBase64String(fields[4]));
+
+                    if (parsed.Challenge.Length >= CHALLENGE_LENGTH)
+                        result.Add(parsed);
+                }
+                catch (FormatException)
+                {
+                }
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// Adds a slot wrapping <paramref name="mainKey"/> with a key derived from
+        /// <paramref name="secret"/>, the authenticator's response to <paramref name="challenge"/>.
+        /// </summary>
+        /// <param name="type">The slot type, e.g. "hello"; lowercase letters and digits</param>
+        /// <param name="credentialId">Identifies the authenticator's credential, opaque to the vault</param>
+        public void AddSecretSlot(string type, byte[] credentialId, byte[] challenge, byte[] secret, byte[] mainKey)
+        {
+            CheckSecretSlotType(type);
+            if (credentialId == null || credentialId.Length == 0)
+                throw new ArgumentException("Credential ID must not be empty.", nameof(credentialId));
+            if (challenge == null || challenge.Length < CHALLENGE_LENGTH)
+                throw new ArgumentException($"Challenge must be at least {CHALLENGE_LENGTH} bytes.", nameof(challenge));
+            if (secret == null || secret.Length < MIN_SECRET_LENGTH)
+                throw new ArgumentException($"Secret must be at least {MIN_SECRET_LENGTH} bytes.", nameof(secret));
+            if (mainKey == null || mainKey.Length != MAIN_KEY_LENGTH)
+                throw new ArgumentException($"Main key must be {MAIN_KEY_LENGTH} bytes.", nameof(mainKey));
+
+            byte[] wrappingKey = DeriveSecretWrappingKey(type, challenge, secret);
+            try
+            {
+                byte[] wrapped = EncryptionUtils.EncryptAuthenticated(mainKey, wrappingKey);
+
+                _slots.Add(string.Join(FIELD_SEPARATOR.ToString(),
+                    type,
+                    HKDF_SHA256,
+                    Convert.ToBase64String(credentialId),
+                    Convert.ToBase64String(challenge),
+                    Convert.ToBase64String(wrapped)));
+            }
+            finally
+            {
+                Array.Clear(wrappingKey, 0, wrappingKey.Length);
+            }
+        }
+
+        /// <summary>
+        /// Tries to recover the main key from a secret slot with the authenticator's response
+        /// to the slot's challenge.
+        /// </summary>
+        /// <returns>False if the secret does not unlock the slot</returns>
+        public bool TryUnlockWithSecret(SecretSlot slot, byte[] secret, out byte[] mainKey)
+        {
+            mainKey = null;
+
+            if (slot == null || secret == null || secret.Length < MIN_SECRET_LENGTH)
+                return false;
+
+            byte[] wrappingKey = DeriveSecretWrappingKey(slot.Type, slot.Challenge, secret);
+            try
+            {
+                if (EncryptionUtils.TryDecryptAuthenticated(slot.WrappedKey, wrappingKey, out byte[] key) &&
+                    key.Length == MAIN_KEY_LENGTH)
+                {
+                    mainKey = key;
+                    return true;
+                }
+
+                return false;
+            }
+            finally
+            {
+                Array.Clear(wrappingKey, 0, wrappingKey.Length);
+            }
+        }
+
+        /// <summary>
+        /// Removes every slot of the given secret slot type, including ones this build cannot read.
+        /// </summary>
+        public void RemoveSecretSlots(string type)
+        {
+            CheckSecretSlotType(type);
+            _slots.RemoveAll(s => s.StartsWith(type + FIELD_SEPARATOR, StringComparison.Ordinal));
+        }
+
+        private static byte[] DeriveSecretWrappingKey(string type, byte[] challenge, byte[] secret)
+        {
+            byte[] info = System.Text.Encoding.ASCII.GetBytes("xcp-ng-center/main-key-slot/" + type);
+            return EncryptionUtils.HkdfSha256(secret, challenge, info, MAIN_KEY_LENGTH);
+        }
+
+        private static void CheckSecretSlotType(string type)
+        {
+            if (string.IsNullOrEmpty(type) || type == PASSWORD_SLOT_TYPE ||
+                !type.All(c => c >= 'a' && c <= 'z' || c >= '0' && c <= '9'))
+                throw new ArgumentException("Secret slot type must be lowercase letters and digits, and not \"password\".", nameof(type));
+        }
+
         private static bool IsPasswordSlot(string slot)
         {
             return slot.StartsWith(PASSWORD_SLOT_TYPE + FIELD_SEPARATOR, StringComparison.Ordinal);
@@ -206,5 +342,24 @@ namespace XenCenterLib
 
             return salt.Length >= PASSWORD_SALT_LENGTH;
         }
+    }
+
+    /// <summary>
+    /// A readable secret slot: what the caller needs to ask its authenticator for the secret.
+    /// </summary>
+    public sealed class SecretSlot
+    {
+        internal SecretSlot(string type, byte[] credentialId, byte[] challenge, byte[] wrappedKey)
+        {
+            Type = type;
+            CredentialId = credentialId;
+            Challenge = challenge;
+            WrappedKey = wrappedKey;
+        }
+
+        public string Type { get; }
+        public byte[] CredentialId { get; }
+        public byte[] Challenge { get; }
+        internal byte[] WrappedKey { get; }
     }
 }

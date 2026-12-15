@@ -15254,4 +15254,38 @@ Do you want to synchronize immediately?</value>
   <data name="NEWSR_LOCALSTORAGE_DEVINFO" xml:space="preserve">
     <value>Enter your Local Storage Device information</value>
   </data>
+  <data name="WINDOWS_HELLO_ALLOW_UNLOCK" xml:space="preserve">
+    <value>Allow unlocking with &amp;Windows Hello</value>
+  </data>
+  <data name="WINDOWS_HELLO_USE" xml:space="preserve">
+    <value>Use &amp;Windows Hello</value>
+  </data>
+  <data name="WINDOWS_HELLO_WAITING" xml:space="preserve">
+    <value>Waiting for Windows Hello...</value>
+  </data>
+  <data name="WINDOWS_HELLO_SETUP_FAILED" xml:space="preserve">
+    <value>Windows Hello could not be set up for unlocking.
+
+{0}</value>
+  </data>
+  <data name="WINDOWS_HELLO_UNLOCK_FAILED" xml:space="preserve">
+    <value>Windows Hello could not unlock your saved session. Enter your main password instead.
+
+{0}</value>
+  </data>
+  <data name="WINDOWS_HELLO_KEY_NOT_FOUND" xml:space="preserve">
+    <value>The Windows Hello key for this saved session no longer exists, for example because Windows Hello was reset. Unlock with your main password, then turn Windows Hello unlocking off and on again in Options.</value>
+  </data>
+  <data name="WINDOWS_HELLO_DEVICE_LOCKED" xml:space="preserve">
+    <value>The security device is locked after too many attempts. Try again later.</value>
+  </data>
+  <data name="WINDOWS_HELLO_KEY_TYPE_UNSUPPORTED" xml:space="preserve">
+    <value>The Windows Hello key on this device is not an RSA key, which is required to derive a stable unlock key.</value>
+  </data>
+  <data name="WINDOWS_HELLO_NO_MATCH" xml:space="preserve">
+    <value>Windows Hello verified you, but its key did not match any saved unlock slot.</value>
+  </data>
+  <data name="WINDOWS_HELLO_ERROR_STATUS" xml:space="preserve">
+    <value>Windows Hello returned: {0}</value>
+  </data>
 </root>

@@ -11,6 +11,7 @@
 	</PropertyGroup>
 	<ItemGroup>
 	  <PackageReference Include="Microsoft.ReportViewer.Runtime.WinForms" Version="12.0.2402.15" />
+	  <PackageReference Include="Microsoft.Windows.SDK.Contracts" Version="10.0.19041.1" />
 	</ItemGroup>
 
 	<ItemGroup>

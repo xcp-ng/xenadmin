@@ -30,6 +30,7 @@
 
 using System;
 using System.Drawing;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using XenAdmin.Core;
 using XenAdmin.Dialogs.RestoreSession;
@@ -44,6 +45,8 @@ namespace XenAdmin.Dialogs.OptionsPages
     /// </summary>
     public partial class SaveAndRestoreOptionsPage : UserControl, IOptionsPage
     {
+        private static readonly log4net.ILog log = log4net.LogManager.GetLogger(System.Reflection.MethodBase.GetCurrentMethod().DeclaringType);
+
         /// <summary>
         /// The vault and main key as edited on this page; null when no main password is set.
         /// Committed to the settings and <see cref="Program.MainKey"/> only on Save.
@@ -51,21 +54,103 @@ namespace XenAdmin.Dialogs.OptionsPages
         private MainKeyVault _vault;
         private byte[] _mainKey;
 
+        private CheckBox _helloCheckBox;
+        private bool _helloSupported;
+
         /// <summary>
         /// Whether to save the server list on OK
         /// </summary>
         protected internal bool SaveAllAfter { get; set; }
 
-        public SaveAndRestoreOptionsPage() 
+        public SaveAndRestoreOptionsPage()
         {
             InitializeComponent();
             saveStateLabel.Text = string.Format(saveStateLabel.Text, BrandManager.BrandConsole);
+            AddHelloCheckBox();
+        }
+
+        /// <summary>
+        /// Adds the Windows Hello checkbox in a new row below the main password checkbox. It
+        /// stays hidden where Windows Hello is not available, unless a Hello slot already
+        /// exists and so must remain removable.
+        /// </summary>
+        private void AddHelloCheckBox()
+        {
+            _helloCheckBox = new CheckBox
+            {
+                AutoSize = true,
+                AutoCheck = false,
+                Margin = requireMainPasswordCheckBox.Margin,
+                Text = UnlockStrings.Get("WINDOWS_HELLO_ALLOW_UNLOCK"),
+                UseVisualStyleBackColor = true,
+                Visible = false
+            };
+            _helloCheckBox.Click += async (sender, e) => await HelloCheckBoxClickedAsync();
+
+            tableLayoutPanel2.RowCount++;
+            tableLayoutPanel2.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            tableLayoutPanel2.Controls.Add(_helloCheckBox, 0, tableLayoutPanel2.RowCount - 1);
+            tableLayoutPanel2.SetColumnSpan(_helloCheckBox, 2);
+        }
+
+        private bool HasHelloSlot => _vault != null && _vault.GetSecretSlots(WindowsHello.SLOT_TYPE).Count > 0;
+
+        private void UpdateHelloCheckBox()
+        {
+            bool passwordSet = requireMainPasswordCheckBox.Checked && _vault != null;
+
+            _helloCheckBox.Visible = _helloSupported || HasHelloSlot;
+            _helloCheckBox.Enabled = passwordSet && (_helloSupported || HasHelloSlot);
+            _helloCheckBox.Checked = passwordSet && HasHelloSlot;
+        }
+
+        private async Task DetectHelloSupportAsync()
+        {
+            _helloSupported = await WindowsHello.IsSupportedAsync();
+            if (!IsDisposed)
+                UpdateHelloCheckBox();
+        }
+
+        private async Task HelloCheckBoxClickedAsync()
+        {
+            if (_vault == null || _mainKey == null)
+                return;
+
+            // Removing an unlock method needs no verification: the password slot remains
+            if (_helloCheckBox.Checked)
+            {
+                _vault.RemoveSecretSlots(WindowsHello.SLOT_TYPE);
+                UpdateHelloCheckBox();
+                return;
+            }
+
+            tableLayoutPanel2.Enabled = false;
+            try
+            {
+                await WindowsHello.EnrollAsync(_vault, _mainKey);
+            }
+            catch (Exception ex)
+            {
+                log.Warn("Windows Hello enrolment failed", ex);
+                using (var dlg = new WarningDialog(string.Format(UnlockStrings.Get("WINDOWS_HELLO_SETUP_FAILED"), ex.Message)))
+                    dlg.ShowDialog(this);
+            }
+            finally
+            {
+                if (!IsDisposed)
+                {
+                    tableLayoutPanel2.Enabled = true;
+                    UpdateHelloCheckBox();
+                }
+            }
         }
 
         private void SaveEverything()
         {
             if (!Registry.AllowCredentialSave)
                 return;
+
+            string[] previousSlots = Properties.Settings.Default.MainKeySlots;
 
             if (!saveStateCheckBox.Checked)
             {
@@ -91,6 +176,9 @@ namespace XenAdmin.Dialogs.OptionsPages
 
                 Program.MainKey = _mainKey;
             }
+
+            // Fire and forget: deletion needs no prompt and failures are only logged
+            _ = WindowsHello.DeleteRemovedCredentialsAsync(previousSlots, Properties.Settings.Default.MainKeySlots);
 
             if (SaveAllAfter)
                 Settings.SaveServerList();
@@ -175,6 +263,8 @@ namespace XenAdmin.Dialogs.OptionsPages
                     changeMainPasswordButton.Enabled = true;
                 }
             }
+
+            UpdateHelloCheckBox();
         }
 
         private void saveStateCheckBox_Click(object sender, EventArgs e)
@@ -206,6 +296,8 @@ namespace XenAdmin.Dialogs.OptionsPages
                 mainPasswordGroupBox.Enabled = saveStateCheckBox.Checked;
                 changeMainPasswordButton.Enabled = requireMainPasswordCheckBox.Checked;
             }
+
+            UpdateHelloCheckBox();
         }
 
         #endregion
@@ -231,6 +323,9 @@ namespace XenAdmin.Dialogs.OptionsPages
 
             requireMainPasswordCheckBox.Checked = reqPass && _vault != null && allowCredSave;
             changeMainPasswordButton.Enabled = reqPass && _vault != null && allowCredSave;
+
+            UpdateHelloCheckBox();
+            _ = DetectHelloSupportAsync();
         }
 
         public bool IsValidToSave(out Control control, out string invalidReason)

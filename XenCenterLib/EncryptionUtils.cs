@@ -226,6 +226,51 @@ namespace XenCenterLib
         }
 
         /// <summary>
+        /// HKDF-SHA256 (RFC 5869): derives <paramref name="length"/> bytes of key material from
+        /// a secret that is high-entropy but not necessarily uniform, such as a signature.
+        /// </summary>
+        public static byte[] HkdfSha256(byte[] inputKeyMaterial, byte[] salt, byte[] info, int length)
+        {
+            if (inputKeyMaterial == null)
+                throw new ArgumentNullException(nameof(inputKeyMaterial));
+            if (length < 1 || length > 255 * HMAC_TAG_LENGTH)
+                throw new ArgumentOutOfRangeException(nameof(length));
+
+            byte[] prk;
+            using (var extract = new HMACSHA256(salt != null && salt.Length > 0 ? salt : new byte[HMAC_TAG_LENGTH]))
+                prk = extract.ComputeHash(inputKeyMaterial);
+
+            try
+            {
+                info = info ?? new byte[0];
+                var okm = new byte[length];
+                var previous = new byte[0];
+
+                using (var expand = new HMACSHA256(prk))
+                {
+                    for (int offset = 0, counter = 1; offset < length; counter++)
+                    {
+                        var block = new byte[previous.Length + info.Length + 1];
+                        Buffer.BlockCopy(previous, 0, block, 0, previous.Length);
+                        Buffer.BlockCopy(info, 0, block, previous.Length, info.Length);
+                        block[block.Length - 1] = (byte)counter;
+
+                        previous = expand.ComputeHash(block);
+                        int count = Math.Min(previous.Length, length - offset);
+                        Buffer.BlockCopy(previous, 0, okm, offset, count);
+                        offset += count;
+                    }
+                }
+
+                return okm;
+            }
+            finally
+            {
+                Array.Clear(prk, 0, prk.Length);
+            }
+        }
+
+        /// <summary>
         /// Encrypts with AES-256-CBC and authenticates with HMAC-SHA256 (encrypt-then-MAC).
         /// Separate encryption and MAC subkeys are derived from <paramref name="key"/>.
         /// </summary>

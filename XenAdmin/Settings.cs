@@ -34,6 +34,7 @@ using System.Configuration;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using XenAdmin.Core;
 using XenAdmin.Dialogs;
@@ -170,22 +171,34 @@ namespace XenAdmin
 
                     Program.MainWindow.CloseSplashScreen();
 
-                    string password = null;
-                    do
-                    {
-                        using (var dialog = new LoadSessionDialog(password != null))
-                            password = dialog.ShowDialog(Program.MainWindow) == DialogResult.OK
-                                ? dialog.Password
-                                : null;
-                    } while (password != null && !RestoreSessionWithPassword(password, true));
+                    var vault = MainKeyVault.Deserialize(Properties.Settings.Default.MainKeySlots);
+                    Func<Task<byte[]>> unlockWithHello = null;
+                    if (vault != null && vault.GetSecretSlots(WindowsHello.SLOT_TYPE).Count > 0)
+                        unlockWithHello = () => WindowsHello.UnlockAsync(vault);
 
-                    Properties.Settings.Default.SaveSession = password != null;
+                    bool unlocked = false;
+                    bool isRetry = false;
+                    while (!unlocked)
+                    {
+                        using (var dialog = new LoadSessionDialog(isRetry, unlockWithHello))
+                        {
+                            if (dialog.ShowDialog(Program.MainWindow) != DialogResult.OK)
+                                break;
+
+                            unlocked = dialog.MainKey != null
+                                ? RestoreSessionWithPassword(null, true, dialog.MainKey)
+                                : RestoreSessionWithPassword(dialog.Password, true);
+                        }
+                        isRetry = true;
+                    }
+
+                    Properties.Settings.Default.SaveSession = unlocked;
                     Properties.Settings.Default.RequirePass = true;
                     Program.SkipSessionSave = true;
 
                     //if the user has cancelled start a new session; on success
                     //RestoreSessionWithPassword has already set Program.MainKey
-                    if (password == null)
+                    if (!unlocked)
                         RestoreSessionWithPassword(null, false);
                 }
                 else
@@ -202,12 +215,13 @@ namespace XenAdmin
         }
 
         /// <summary>
-        /// Tries to restore the session list, unlocking it with the given password if one is
-        /// required. On success with a password, sets <see cref="Program.MainKey"/>.
+        /// Tries to restore the session list, unlocking it with the given main key, or else
+        /// the given password, if one is required. On a successful unlock, sets
+        /// <see cref="Program.MainKey"/>.
         /// Returns true if successful, false otherwise (usually due to
         /// a decryption failure, in turn due to a wrong password).
         /// </summary>
-        private static bool RestoreSessionWithPassword(string password, bool useOriginalList)
+        private static bool RestoreSessionWithPassword(string password, bool useOriginalList, byte[] mainKey = null)
         {
             string[] encServerList;
 
@@ -240,7 +254,9 @@ namespace XenAdmin
                     return false;
                 }
             }
-            else if (!TryUnlockServerList(encServerList, password, out decryptedList))
+            else if (mainKey != null
+                         ? !TryDecryptServerList(encServerList, mainKey, out decryptedList)
+                         : !TryUnlockServerList(encServerList, password, out decryptedList))
             {
                 // Problem decrypting -> wrong password entered...
                 return false;
@@ -388,6 +404,41 @@ namespace XenAdmin
 
                 log.Info("Upgraded the saved session to PBKDF2 key-slot encryption");
             }
+
+            Program.MainKey = mainKey;
+            return true;
+        }
+
+        /// <summary>
+        /// Decrypts the password-protected server list with a main key already recovered from
+        /// <see cref="MainKeyVault"/> (e.g. through Windows Hello) and sets <see cref="Program.MainKey"/>.
+        /// Legacy-format entries cannot be read this way; they need the password.
+        /// </summary>
+        private static bool TryDecryptServerList(string[] encServerList, byte[] mainKey, out string[] decryptedList)
+        {
+            decryptedList = new string[encServerList.Length];
+
+            try
+            {
+                for (int i = 0; i < encServerList.Length; i++)
+                {
+                    if (!EncryptionUtils.IsAuthenticatedString(encServerList[i]))
+                    {
+                        log.Warn("Session entry is in the legacy format and needs the main password");
+                        return false;
+                    }
+
+                    decryptedList[i] = EncryptionUtils.DecryptStringAuthenticated(encServerList[i], mainKey);
+                }
+            }
+            catch (Exception exp)
+            {
+                log.Warn("Could not decrypt session information with the main key", exp);
+                return false;
+            }
+
+            if (!AreValidSessionEntries(decryptedList))
+                return false;
 
             Program.MainKey = mainKey;
             return true;
