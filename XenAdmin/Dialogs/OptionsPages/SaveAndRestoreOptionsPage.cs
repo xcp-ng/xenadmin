@@ -130,8 +130,23 @@ namespace XenAdmin.Dialogs.OptionsPages
             int height = contentHeight + chromeHeight;
 
             if (mainPasswordGroupBox.Height != height)
+            {
                 mainPasswordGroupBox.Height = height;
+                RequiredHeightChanged?.Invoke(this, EventArgs.Empty);
+            }
         }
+
+        /// <summary>
+        /// Raised when the main password group box is resized to its content, so that a host
+        /// that does not size itself to the page (such as SaveAndRestoreDialog) can resize.
+        /// </summary>
+        public event EventHandler RequiredHeightChanged;
+
+        /// <summary>
+        /// The height the page needs to show all of its content at its current width.
+        /// </summary>
+        public int RequiredHeight =>
+            tableLayoutPanel1.GetPreferredSize(new Size(tableLayoutPanel1.Width, 0)).Height + Padding.Vertical;
 
         private void DeleteUnsavedHelloCredentials()
         {
