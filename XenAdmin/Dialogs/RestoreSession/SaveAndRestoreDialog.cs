@@ -29,6 +29,7 @@
  */
 
 using System;
+using System.Windows.Forms;
 
 namespace XenAdmin.Dialogs.RestoreSession
 {
@@ -45,6 +46,29 @@ namespace XenAdmin.Dialogs.RestoreSession
             saveAndRestoreOptionsPage1.SaveAllAfter = false;
         }
 
+        protected override void OnLoad(EventArgs e)
+        {
+            base.OnLoad(e);
+            saveAndRestoreOptionsPage1.Build();
+
+            // The page's quick unlock rows are shown or hidden at run time, so the dialog is
+            // resized to fit the page rather than relying on its designed size.
+            _designedClientHeight = ClientSize.Height;
+            FitToPage();
+            saveAndRestoreOptionsPage1.RequiredHeightChanged += (sender, args) => FitToPage();
+        }
+
+        private int _designedClientHeight;
+
+        private void FitToPage()
+        {
+            int shortfall = saveAndRestoreOptionsPage1.RequiredHeight - saveAndRestoreOptionsPage1.Height;
+            int height = Math.Max(_designedClientHeight, ClientSize.Height + shortfall);
+
+            if (ClientSize.Height != height)
+                ClientSize = new System.Drawing.Size(ClientSize.Width, height);
+        }
+
         void cancelButton_Click(object sender, EventArgs e)
         {
             Close();
@@ -52,6 +76,13 @@ namespace XenAdmin.Dialogs.RestoreSession
 
         void okButton_Click(object sender, EventArgs e)
         {
+            if (!saveAndRestoreOptionsPage1.IsValidToSave(out Control control, out string invalidReason))
+            {
+                saveAndRestoreOptionsPage1.ShowValidationMessages(control, invalidReason);
+                DialogResult = DialogResult.None;
+                return;
+            }
+
             SaveEverything();
             Close();
         }

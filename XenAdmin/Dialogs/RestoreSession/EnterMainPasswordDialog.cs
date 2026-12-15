@@ -30,27 +30,41 @@
 
 using System;
 using System.Windows.Forms;
-using XenAdmin.Core;
-using XenCenterLib;
 
 
 namespace XenAdmin.Dialogs.RestoreSession
 {
     public partial class EnterMainPasswordDialog : XenDialogBase
     {
-        private readonly byte[] _temporaryMainPassword;
+        private readonly Func<string, bool> _verifyPassword;
 
-        public EnterMainPasswordDialog(byte[] temporaryMainPassword)
+        /// <param name="verifyPassword">Returns whether the entered password is the main password</param>
+        public EnterMainPasswordDialog(Func<string, bool> verifyPassword)
         {
             InitializeComponent();
-            _temporaryMainPassword = temporaryMainPassword;
+            _verifyPassword = verifyPassword;
             passwordError.Visible = false;
         }
 
+        /// <summary>
+        /// The verified main password, once the dialog has returned OK.
+        /// </summary>
+        public string Password => mainTextBox.Text;
+
         private void okButton_Click(object sender, EventArgs e)
         {
-            if (!string.IsNullOrEmpty(mainTextBox.Text) &&
-                Helpers.ArrayElementsEqual(EncryptionUtils.ComputeHash(mainTextBox.Text), _temporaryMainPassword))
+            bool correct;
+            Cursor.Current = Cursors.WaitCursor;
+            try
+            {
+                correct = !string.IsNullOrEmpty(mainTextBox.Text) && _verifyPassword(mainTextBox.Text);
+            }
+            finally
+            {
+                Cursor.Current = Cursors.Default;
+            }
+
+            if (correct)
             {
                 DialogResult = DialogResult.OK;
             }

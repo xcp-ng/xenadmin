@@ -41,6 +41,19 @@ namespace XenCenterLib
 
         private const int SALT_LENGTH = 16;
 
+        /// <summary>
+        /// Marks strings produced by <see cref="EncryptStringAuthenticated"/>. Base64 never
+        /// contains '$', so the prefix cannot collide with the "cipher,salt" strings written
+        /// by <see cref="Protect"/> or by older releases.
+        /// </summary>
+        private const string AUTHENTICATED_PREFIX = "2$";
+        private const int AES_BLOCK_LENGTH = 16;
+        private const int HMAC_TAG_LENGTH = 32;
+        public const int AUTHENTICATED_KEY_LENGTH = 32;
+        private const int MIN_PBKDF2_SALT_LENGTH = 8;
+        private static readonly byte[] EncryptionSubkeyLabel = Encoding.ASCII.GetBytes("xcp-ng-center/aes-256-cbc");
+        private static readonly byte[] MacSubkeyLabel = Encoding.ASCII.GetBytes("xcp-ng-center/hmac-sha256");
+
         public enum HashMethod
         {
             Md5,
@@ -118,40 +131,13 @@ namespace XenCenterLib
         }
 
         /// <summary>
-        /// Encrypt a given string using the given key.
+        /// Decrypts a string in the legacy password format: AES-CBC keyed with an unsalted
+        /// SHA256 (or, for the oldest data, MD5) hash of the password, with no integrity check.
+        /// Only used to read and migrate data written by older releases; new data is written
+        /// with <see cref="EncryptStringAuthenticated"/>.
         /// </summary>
-        /// <param name="clearString">The string to encrypt.</param>
-        /// <param name="keyBytes">The key for the encryption algorithm</param>
-        /// <returns>The Base64 encoded cipher text</returns>
-        public static string EncryptString(string clearString, byte[] keyBytes)
-        {
-            byte[] saltBytes = GetSalt();
-
-            using (var alg = new AesManaged
-                   {
-                       Key = keyBytes,
-                       IV = saltBytes,
-                       Padding = PaddingMode.PKCS7,//default value
-                       Mode = CipherMode.CBC//default value
-                   })
-            {
-                using (var ms = new MemoryStream())
-                using (var cs = new CryptoStream(ms, alg.CreateEncryptor(), CryptoStreamMode.Write))
-                {
-                    byte[] clearBytes = Encoding.Unicode.GetBytes(clearString);
-                    cs.Write(clearBytes, 0, clearBytes.Length);
-                    cs.FlushFinalBlock(); //important for getting the padding right
-                    return $"{Convert.ToBase64String(ms.ToArray())},{Convert.ToBase64String(saltBytes)}";
-                }
-            }
-        }
-
-        /// <summary>
-        /// Decrypt some cipher text that was created by the encryptString method.
-        /// </summary>
-        /// <param name="cipherText64">The base64 encoded cipher text that was produced
-        /// by encryptString</param>
-        /// <param name="key">The key for the decryption algorithm</param>
+        /// <param name="cipherText64">The "cipher,iv" Base64 string to decrypt</param>
+        /// <param name="key">The password the data was encrypted with</param>
         /// <returns>The decrypted text.</returns>
         public static string DecryptString(string cipherText64, string key)
         {
@@ -200,12 +186,259 @@ namespace XenCenterLib
 
         private static byte[] GetSalt()
         {
-            using (var rngCsProvider = new RNGCryptoServiceProvider())
+            return GetRandomBytes(SALT_LENGTH);
+        }
+
+        public static byte[] GetRandomBytes(int length)
+        {
+            using (var rng = RandomNumberGenerator.Create())
             {
-                var saltBytes = new byte[SALT_LENGTH];
-                rngCsProvider.GetBytes(saltBytes);
-                return saltBytes;
+                var bytes = new byte[length];
+                rng.GetBytes(bytes);
+                return bytes;
             }
+        }
+
+        /// <summary>
+        /// Derives a key from a password with PBKDF2-HMAC-SHA256. The password is
+        /// NFC-normalized and UTF-8 encoded first, so the same password typed with
+        /// different Unicode compositions derives the same key.
+        /// </summary>
+        public static byte[] DeriveKeyFromPassword(string password, byte[] salt, int iterations, int length)
+        {
+            if (password == null)
+                throw new ArgumentNullException(nameof(password));
+            if (salt == null || salt.Length < MIN_PBKDF2_SALT_LENGTH)
+                throw new ArgumentException($"Salt must be at least {MIN_PBKDF2_SALT_LENGTH} bytes.", nameof(salt));
+            if (iterations < 1)
+                throw new ArgumentOutOfRangeException(nameof(iterations));
+
+            byte[] passwordBytes = Encoding.UTF8.GetBytes(NormalizePassword(password));
+            try
+            {
+                using (var kdf = new Rfc2898DeriveBytes(passwordBytes, salt, iterations, HashAlgorithmName.SHA256))
+                    return kdf.GetBytes(length);
+            }
+            finally
+            {
+                Array.Clear(passwordBytes, 0, passwordBytes.Length);
+            }
+        }
+
+        /// <summary>
+        /// NFC form of the password. A string that cannot be normalized (e.g. one containing an
+        /// unpaired surrogate) is used as it is: that outcome is the same every time for the same
+        /// string, so the derived key is still stable.
+        /// </summary>
+        private static string NormalizePassword(string password)
+        {
+            try
+            {
+                return password.Normalize(NormalizationForm.FormC);
+            }
+            catch (ArgumentException)
+            {
+                return password;
+            }
+        }
+
+        /// <summary>
+        /// HKDF-SHA256 (RFC 5869): derives <paramref name="length"/> bytes of key material from
+        /// a secret that is high-entropy but not necessarily uniform, such as a signature.
+        /// </summary>
+        public static byte[] HkdfSha256(byte[] inputKeyMaterial, byte[] salt, byte[] info, int length)
+        {
+            if (inputKeyMaterial == null)
+                throw new ArgumentNullException(nameof(inputKeyMaterial));
+            if (length < 1 || length > 255 * HMAC_TAG_LENGTH)
+                throw new ArgumentOutOfRangeException(nameof(length));
+
+            byte[] prk;
+            using (var extract = new HMACSHA256(salt != null && salt.Length > 0 ? salt : new byte[HMAC_TAG_LENGTH]))
+                prk = extract.ComputeHash(inputKeyMaterial);
+
+            try
+            {
+                info = info ?? new byte[0];
+                var okm = new byte[length];
+                var previous = new byte[0];
+
+                using (var expand = new HMACSHA256(prk))
+                {
+                    for (int offset = 0, counter = 1; offset < length; counter++)
+                    {
+                        var block = new byte[previous.Length + info.Length + 1];
+                        Buffer.BlockCopy(previous, 0, block, 0, previous.Length);
+                        Buffer.BlockCopy(info, 0, block, previous.Length, info.Length);
+                        block[block.Length - 1] = (byte)counter;
+
+                        previous = expand.ComputeHash(block);
+                        int count = Math.Min(previous.Length, length - offset);
+                        Buffer.BlockCopy(previous, 0, okm, offset, count);
+                        offset += count;
+                    }
+                }
+
+                return okm;
+            }
+            finally
+            {
+                Array.Clear(prk, 0, prk.Length);
+            }
+        }
+
+        /// <summary>
+        /// Encrypts with AES-256-CBC and authenticates with HMAC-SHA256 (encrypt-then-MAC).
+        /// Separate encryption and MAC subkeys are derived from <paramref name="key"/>.
+        /// </summary>
+        /// <param name="plaintext">The data to encrypt</param>
+        /// <param name="key">A 32-byte key</param>
+        /// <returns>IV || ciphertext || tag</returns>
+        public static byte[] EncryptAuthenticated(byte[] plaintext, byte[] key)
+        {
+            if (plaintext == null)
+                throw new ArgumentNullException(nameof(plaintext));
+            CheckAuthenticatedKey(key);
+
+            DeriveSubkeys(key, out byte[] encKey, out byte[] macKey);
+            try
+            {
+                byte[] iv = GetRandomBytes(AES_BLOCK_LENGTH);
+                byte[] cipher;
+
+                using (var aes = new AesCryptoServiceProvider { Key = encKey, IV = iv, Mode = CipherMode.CBC, Padding = PaddingMode.PKCS7 })
+                using (var encryptor = aes.CreateEncryptor())
+                    cipher = encryptor.TransformFinalBlock(plaintext, 0, plaintext.Length);
+
+                var result = new byte[iv.Length + cipher.Length + HMAC_TAG_LENGTH];
+                Buffer.BlockCopy(iv, 0, result, 0, iv.Length);
+                Buffer.BlockCopy(cipher, 0, result, iv.Length, cipher.Length);
+
+                using (var hmac = new HMACSHA256(macKey))
+                {
+                    byte[] tag = hmac.ComputeHash(result, 0, iv.Length + cipher.Length);
+                    Buffer.BlockCopy(tag, 0, result, iv.Length + cipher.Length, HMAC_TAG_LENGTH);
+                }
+
+                return result;
+            }
+            finally
+            {
+                Array.Clear(encKey, 0, encKey.Length);
+                Array.Clear(macKey, 0, macKey.Length);
+            }
+        }
+
+        /// <summary>
+        /// Verifies and decrypts data produced by <see cref="EncryptAuthenticated"/>.
+        /// Returns false if the data is malformed, was tampered with, or the key is wrong.
+        /// </summary>
+        public static bool TryDecryptAuthenticated(byte[] data, byte[] key, out byte[] plaintext)
+        {
+            plaintext = null;
+
+            if (data == null || key == null || key.Length != AUTHENTICATED_KEY_LENGTH)
+                return false;
+
+            int cipherLength = data.Length - AES_BLOCK_LENGTH - HMAC_TAG_LENGTH;
+            if (cipherLength < AES_BLOCK_LENGTH || cipherLength % AES_BLOCK_LENGTH != 0)
+                return false;
+
+            DeriveSubkeys(key, out byte[] encKey, out byte[] macKey);
+            try
+            {
+                int signedLength = AES_BLOCK_LENGTH + cipherLength;
+
+                byte[] expectedTag;
+                using (var hmac = new HMACSHA256(macKey))
+                    expectedTag = hmac.ComputeHash(data, 0, signedLength);
+
+                if (!FixedTimeEquals(expectedTag, data, signedLength))
+                    return false;
+
+                var iv = new byte[AES_BLOCK_LENGTH];
+                Buffer.BlockCopy(data, 0, iv, 0, AES_BLOCK_LENGTH);
+
+                using (var aes = new AesCryptoServiceProvider { Key = encKey, IV = iv, Mode = CipherMode.CBC, Padding = PaddingMode.PKCS7 })
+                using (var decryptor = aes.CreateDecryptor())
+                    plaintext = decryptor.TransformFinalBlock(data, AES_BLOCK_LENGTH, cipherLength);
+
+                return true;
+            }
+            catch (CryptographicException)
+            {
+                return false;
+            }
+            finally
+            {
+                Array.Clear(encKey, 0, encKey.Length);
+                Array.Clear(macKey, 0, macKey.Length);
+            }
+        }
+
+        public static bool IsAuthenticatedString(string data)
+        {
+            return data != null && data.StartsWith(AUTHENTICATED_PREFIX, StringComparison.Ordinal);
+        }
+
+        /// <summary>
+        /// Encrypts a string with <see cref="EncryptAuthenticated"/>.
+        /// </summary>
+        /// <returns>"2$" followed by the Base64 encoded IV, ciphertext and tag</returns>
+        public static string EncryptStringAuthenticated(string clearString, byte[] key)
+        {
+            if (clearString == null)
+                throw new ArgumentNullException(nameof(clearString));
+
+            byte[] data = EncryptAuthenticated(Encoding.UTF8.GetBytes(clearString), key);
+            return AUTHENTICATED_PREFIX + Convert.ToBase64String(data);
+        }
+
+        /// <summary>
+        /// Decrypts a string produced by <see cref="EncryptStringAuthenticated"/>.
+        /// </summary>
+        /// <exception cref="CryptographicException">The data was tampered with or the key is wrong.</exception>
+        /// <exception cref="FormatException">The string is not in the authenticated format.</exception>
+        public static string DecryptStringAuthenticated(string cipherString, byte[] key)
+        {
+            if (!IsAuthenticatedString(cipherString))
+                throw new FormatException("The string is not in the authenticated encryption format.");
+
+            byte[] data = Convert.FromBase64String(cipherString.Substring(AUTHENTICATED_PREFIX.Length));
+
+            if (!TryDecryptAuthenticated(data, key, out byte[] plaintext))
+                throw new CryptographicException("Authentication of the encrypted data failed.");
+
+            return Encoding.UTF8.GetString(plaintext);
+        }
+
+        private static void CheckAuthenticatedKey(byte[] key)
+        {
+            if (key == null)
+                throw new ArgumentNullException(nameof(key));
+            if (key.Length != AUTHENTICATED_KEY_LENGTH)
+                throw new ArgumentException($"Key must be {AUTHENTICATED_KEY_LENGTH} bytes.", nameof(key));
+        }
+
+        private static void DeriveSubkeys(byte[] key, out byte[] encKey, out byte[] macKey)
+        {
+            using (var hmac = new HMACSHA256(key))
+            {
+                encKey = hmac.ComputeHash(EncryptionSubkeyLabel);
+                macKey = hmac.ComputeHash(MacSubkeyLabel);
+            }
+        }
+
+        /// <summary>
+        /// Compares <paramref name="expected"/> with the bytes of <paramref name="data"/> starting
+        /// at <paramref name="offset"/>, taking the same time wherever the first difference is.
+        /// </summary>
+        private static bool FixedTimeEquals(byte[] expected, byte[] data, int offset)
+        {
+            int diff = 0;
+            for (int i = 0; i < expected.Length; i++)
+                diff |= expected[i] ^ data[offset + i];
+            return diff == 0;
         }
     }
 }

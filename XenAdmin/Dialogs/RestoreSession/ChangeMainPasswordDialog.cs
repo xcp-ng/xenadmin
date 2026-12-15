@@ -30,25 +30,24 @@
 
 using System;
 using System.Windows.Forms;
-using XenAdmin.Core;
-using XenCenterLib;
 
 
 namespace XenAdmin.Dialogs.RestoreSession
 {
     public partial class ChangeMainPasswordDialog : XenDialogBase
     {
-        private readonly byte[] _currentPasswordHash;
+        private readonly Func<string, bool> _verifyCurrentPassword;
 
-        public ChangeMainPasswordDialog(byte[] currentPasswordHash)
+        /// <param name="verifyCurrentPassword">Returns whether the entered password is the current main password</param>
+        public ChangeMainPasswordDialog(Func<string, bool> verifyCurrentPassword)
         {
             InitializeComponent();
-            _currentPasswordHash = currentPasswordHash;
+            _verifyCurrentPassword = verifyCurrentPassword;
             currentPasswordError.Visible = false;
             newPasswordError.Visible = false;
         }
 
-        public byte[] NewPassword { get; private set; }
+        public string NewPassword { get; private set; }
 
         private void currentTextBox_TextChanged(object sender, EventArgs e)
         {
@@ -67,13 +66,22 @@ namespace XenAdmin.Dialogs.RestoreSession
 
         private void okButton_Click(object sender, EventArgs e)
         {
-            var currentPasswordCorrect = !string.IsNullOrEmpty(currentTextBox.Text) &&
-                                     Helpers.ArrayElementsEqual(EncryptionUtils.ComputeHash(currentTextBox.Text), _currentPasswordHash);
+            bool currentPasswordCorrect;
+            Cursor.Current = Cursors.WaitCursor;
+            try
+            {
+                currentPasswordCorrect = !string.IsNullOrEmpty(currentTextBox.Text) &&
+                                         _verifyCurrentPassword(currentTextBox.Text);
+            }
+            finally
+            {
+                Cursor.Current = Cursors.Default;
+            }
 
             if (currentPasswordCorrect && !string.IsNullOrEmpty(mainTextBox.Text) &&
                 mainTextBox.Text == reEnterMainTextBox.Text)
             {
-                NewPassword = EncryptionUtils.ComputeHash(mainTextBox.Text);
+                NewPassword = mainTextBox.Text;
                 DialogResult = DialogResult.OK;
                 return;
             }

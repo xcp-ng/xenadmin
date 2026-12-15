@@ -5,6 +5,7 @@ using System.ComponentModel;
 using System.Configuration;
 using System.Drawing;
 using System.IO;
+using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Windows.Forms;
 using System.Xml.Serialization;
@@ -16,6 +17,8 @@ namespace XenAdmin.Properties
 
     public class Settings : INotifyPropertyChanged
     {
+        private static readonly log4net.ILog log = log4net.LogManager.GetLogger(System.Reflection.MethodBase.GetCurrentMethod().DeclaringType);
+
         private static string _settingsPath;
             
 
@@ -82,6 +85,7 @@ namespace XenAdmin.Properties
         private string _puttyLocation = string.Empty;
         private string _openSshLocation = string.Empty;
         private string[] _serverList = Array.Empty<string>();
+        private string[] _mainKeySlots = Array.Empty<string>();
         private string[] _disabledPlugins = Array.Empty<string>();
         private string[] _ignoreFirstRunWizards = Array.Empty<string>();
         private bool _showTimestampsInUpdatesLog = true;
@@ -780,6 +784,21 @@ namespace XenAdmin.Properties
             }
         }
 
+        /// <summary>
+        /// Serialized <see cref="XenCenterLib.MainKeyVault"/> slots protecting the key that
+        /// encrypts <see cref="ServerList"/> when <see cref="RequirePass"/> is set.
+        /// </summary>
+        public string[] MainKeySlots
+        {
+            get => _mainKeySlots;
+            set
+            {
+                if (Equals(value, _mainKeySlots)) return;
+                _mainKeySlots = value;
+                OnPropertyChanged();
+            }
+        }
+
         public string[] DisabledPlugins
         {
             get => _disabledPlugins;
@@ -900,6 +919,14 @@ namespace XenAdmin.Properties
 
         public event SettingChangingEventHandler SettingChanging;
 
+        /// <summary>
+        /// A copy of <see cref="MainKeySlots"/> kept beside Settings.xml. Releases older than
+        /// the key-slot vault drop the MainKeySlots element when they rewrite Settings.xml but
+        /// keep <see cref="ServerList"/> as it is, which would leave that list encrypted under
+        /// a key nothing can recover; on loading, the vault is restored from this copy.
+        /// </summary>
+        private static string MainKeySlotsBackupPath => Path.Combine(Path.GetDirectoryName(_settingsPath), "MainKeySlots.backup");
+
         internal static void Load()
         {
             if (!File.Exists(_settingsPath))
@@ -913,14 +940,82 @@ namespace XenAdmin.Properties
                 XmlSerializer x = new XmlSerializer(typeof(Settings));
                 Default = (Settings)x.Deserialize(fs);
             }
+
+            RestoreMainKeySlots();
+        }
+
+        private static void RestoreMainKeySlots()
+        {
+            try
+            {
+                if (Default.MainKeySlots != null && Default.MainKeySlots.Length > 0 ||
+                    Default.ServerList == null || !Default.ServerList.Any(XenCenterLib.EncryptionUtils.IsAuthenticatedString) ||
+                    !File.Exists(MainKeySlotsBackupPath))
+                    return;
+
+                string[] slots = File.ReadAllLines(MainKeySlotsBackupPath).Where(s => s.Length > 0).ToArray();
+                if (slots.Length == 0)
+                    return;
+
+                Default.MainKeySlots = slots;
+                Default.RequirePass = true;
+                log.Info("Restored the main key vault from its backup copy");
+            }
+            catch (Exception e)
+            {
+                log.Warn("Could not restore the main key vault from its backup copy", e);
+            }
         }
 
         internal void Save()
         {
-            using (var fs = new FileStream(_settingsPath, FileMode.Create))
+            WriteAtomically(_settingsPath, fs =>
             {
                 XmlSerializer x = new XmlSerializer(typeof(Settings));
                 x.Serialize(fs, Default);
+            });
+
+            if (Default.MainKeySlots != null && Default.MainKeySlots.Length > 0)
+                WriteAtomically(MainKeySlotsBackupPath, fs =>
+                {
+                    using (var writer = new StreamWriter(fs, new System.Text.UTF8Encoding(false), 1024, true))
+                        foreach (string slot in Default.MainKeySlots)
+                            writer.WriteLine(slot);
+                });
+            else if (File.Exists(MainKeySlotsBackupPath))
+                File.Delete(MainKeySlotsBackupPath);
+        }
+
+        /// <summary>
+        /// Writes a file through a temporary file, so a crash part-way through leaves the
+        /// previous contents rather than a truncated file.
+        /// </summary>
+        private static void WriteAtomically(string path, Action<Stream> write)
+        {
+            string temporaryPath = path + ".tmp";
+
+            using (var fs = new FileStream(temporaryPath, FileMode.Create))
+            {
+                write(fs);
+                fs.Flush(true);
+            }
+
+            if (!File.Exists(path))
+            {
+                File.Move(temporaryPath, path);
+                return;
+            }
+
+            try
+            {
+                File.Replace(temporaryPath, path, null);
+            }
+            catch (Exception e) when (e is IOException || e is PlatformNotSupportedException || e is UnauthorizedAccessException)
+            {
+                // Some file systems (e.g. FAT, some network shares) cannot replace atomically
+                log.Debug($"Could not replace {path} atomically; copying over it instead", e);
+                File.Copy(temporaryPath, path, true);
+                File.Delete(temporaryPath);
             }
         }
 

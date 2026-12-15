@@ -87,11 +87,12 @@ namespace XenAdmin
         }
 
         /// <summary>
-        /// The secure hash of the main password used to load the client session.
+        /// The main key that encrypts the saved session when a main password is required,
+        /// recovered from <see cref="XenCenterLib.MainKeyVault"/> when the session was unlocked.
         /// If this is null then no prior session existed and the user should be prompted
         /// to save his session when the UI is quit.
         /// </summary>
-        public static byte[] MainPassword = null;
+        public static byte[] MainKey = null;
 
         /// <summary>
         /// A true value here indicates the user does not want to save session information for this
